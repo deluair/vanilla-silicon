@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "snapshot_utc": "2026-12-24T14:27:43+00:00",
+  "spx_chain": {
+    "source": "CRAN RND v1.2 (sp500.2013.06.24.rda, originally Cboe Delayed Quote Table)",
+    "quote_date": "2013-06-24",
+    "spot": 1573.09,
+    "days_to_expiry": 53.0,
+    "maturity_years": 0.14520547945205478,
+    "rate": 0.0005,
+    "atm_parity_forward": 1568.4480723272839,
+    "atm_parity_div_yield": 0.020851824483579105,
+    "n_strikes": 173,
+    "n_contracts": 346
+  },
+  "deribit_chains": {
+    "snapshot_utc": "2026-12-24T14:27:43+00:00",
+    "btc_contracts": 1000,
+    "eth_contracts": 773,
+    "total_contracts": 1773,
+    "settlement_note": "Deribit BTC/ETH options are coin-settled (premiums quoted in BTC/ETH per 1 coin underlying). USD mark premium is computed as price_usd = mark_price_coin * underlying_price_usd on the matched futures contract (`underlying_index`), priced via Black-76 with r = 0."
+  },
+  "citations": [
+    "Black, F., & Scholes, M. (1973). The Pricing of Options and Corporate Liabilities. Journal of Political Economy, 81(3), 637-654.",
+    "Merton, R. C. (1973). Theory of Rational Option Pricing. Bell Journal of Economics and Management Science, 4(1), 141-183.",
+    "Black, F. (1976). The Pricing of Commodity Contracts. Journal of Financial Economics, 3(1-2), 167-179.",
+    "Bachelier, L. (1900). Theorie de la speculation. Annales scientifiques de l'Ecole Normale Superieure, 17, 21-86.",
+    "Jackel, P. (2015). Let's Be Rational. Wilmott, 2015(75), 40-53.",
+    "Cody, W. J. (1969). Rational Chebyshev Approximations for the Error Function. Mathematics of Computation, 23(107), 631-637.",
+    "Hamidieh, K. (2017). RND: Risk Neutral Density Extraction Package (CRAN v1.2, Cboe S&P 500 2013-06-24 snapshot)."
+  ],
+  "files": [
+    {
+      "file": "data/RND_1.2.tar.gz",
+      "size_bytes": 45047,
+      "sha256": "05b18330fbe734153a9e387402f16ee9242bc54ff12a0a7e20880dc2df5585e6",
+      "source_url": "https://cran.r-project.org/src/contrib/RND_1.2.tar.gz",
+      "description": "CRAN RND v1.2 source tarball containing Cboe SPX 2013-06-24 chain"
+    },
+    {
+      "file": "data/sp500_2013_06_24.csv",
+      "size_bytes": 55263,
+      "sha256": "81bf32f294203bc342b2c813db0cd7651a452a54331c3f072fa021da1f44a0bc",
+      "rows": 346,
+      "columns": 14,
+      "description": "Derived Cboe S&P 500 option chain (173 strikes x calls+puts = 346 contracts)"
+    },
+    {
+      "file": "data/deribit_btc_options.json",
+      "size_bytes": 775737,
+      "sha256": "f6de2c5eae3cb56affc88cb7866385b9360e4a48e48d69f33eed61d56114b161",
+      "source_url": "https://www.deribit.com/api/v2/public/get_book_summary_by_currency?currency=BTC&kind=option",
+      "raw_count": 1044,
+      "snapshot_utc": "2026-12-24T14:27:43+00:00"
+    },
+    {
+      "file": "data/deribit_eth_options.json",
+      "size_bytes": 597884,
+      "sha256": "185b8da0bbebd0d965715b913d91c16dbdfc63d0b859f304a184ebdae7fb68e2",
+      "source_url": "https://www.deribit.com/api/v2/public/get_book_summary_by_currency?currency=ETH&kind=option",
+      "raw_count": 810,
+      "snapshot_utc": "2026-12-24T14:27:43+00:00"
+    },
+    {
+      "file": "data/deribit_options.csv",
+      "size_bytes": 309811,
+      "sha256": "749dd40da227afefb563d1612a3c0f7d739a3a220ae9426b279dd0eac4988150",
+      "rows": 1773,
+      "columns": 14,
+      "snapshot_utc": "2026-12-24T14:27:43+00:00",
+      "description": "Cleaned live Deribit BTC+ETH European options with coin-settled premiums converted to USD"
+    },
+    {
+      "file": "data/oracle_reference.json",
+      "size_bytes": 79262,
+      "sha256": "2a78d696dbdd5bded1fb0726e5151b9ceabe62247991ed2c05634f0515c73c0a",
+      "description": "Independent QuantLib 1.44.1 + SciPy brentq + 50-digit mpmath oracle receipts"
+    }
+  ]
+}

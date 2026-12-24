@@ -1,0 +1,174 @@
+"""Deterministic exit-code, finiteness (NaN & +/-Inf), overflow, and (st_dev, st_ino) aliasing safety suite."""
+
+from __future__ import annotations
+
+import os
+import pathlib
+import struct
+import subprocess
+
+import numpy as np
+import pytest
+
+from silicon.protocol import (
+    EXIT_ALIAS_GUARD,
+    EXIT_BAD_ARGS,
+    EXIT_BAD_HEADER,
+    EXIT_DOMAIN_ERR,
+    EXIT_IN_IO,
+    EXIT_OK,
+    EXIT_OUT_OPEN,
+    MAGIC_IN,
+    MAX_ITER_LIMIT,
+    MAX_N,
+    MODE_IV_INVERT,
+    MODE_PRICE_GREEKS,
+    pack_contracts_input,
+    pack_math_probe_input,
+)
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+ALL_BINS = [
+    ROOT / "dist" / "vanilla_arm64",
+    ROOT / "baselines" / "c" / "vanilla_c_simd",
+    ROOT / "baselines" / "c" / "vanilla_c",
+]
+
+
+def _valid_bsm_payload() -> bytes:
+    return pack_contracts_input(
+        MODE_PRICE_GREEKS,
+        np.array([100.0, 105.0]),
+        np.array([100.0, 100.0]),
+        np.array([0.5, 0.5]),
+        np.array([0.04, 0.04]),
+        np.array([0.01, 0.01]),
+        np.array([0.20, 0.25]),
+        np.array([1.0, -1.0]),
+        np.array([0.0, 0.0]),
+    )
+
+
+@pytest.mark.parametrize("bin_path", ALL_BINS, ids=["arm64", "neon_c", "scalar_c"])
+def test_exact_exit_codes_args_and_io(bin_path: pathlib.Path, tmp_path: pathlib.Path) -> None:
+    # Bad argc -> exact EXIT_BAD_ARGS (1)
+    assert subprocess.run([str(bin_path)], check=False).returncode == EXIT_BAD_ARGS
+    assert subprocess.run([str(bin_path), "only_one"], check=False).returncode == EXIT_BAD_ARGS
+
+    # Missing input file -> exact EXIT_IN_IO (2)
+    assert subprocess.run([str(bin_path), str(tmp_path / "missing.bin"), str(tmp_path / "out.bin")], check=False).returncode == EXIT_IN_IO
+
+    # Short (< 64B) input file -> exact EXIT_IN_IO (2)
+    short_f = tmp_path / "short.bin"
+    short_f.write_bytes(b"\x00" * 32)
+    assert subprocess.run([str(bin_path), str(short_f), str(tmp_path / "out.bin")], check=False).returncode == EXIT_IN_IO
+
+    # Unwritable output path -> exact EXIT_OUT_OPEN (4)
+    in_f = tmp_path / "valid.bin"
+    in_f.write_bytes(_valid_bsm_payload())
+    assert subprocess.run([str(bin_path), str(in_f), str(tmp_path / "no_such_dir" / "out.bin")], check=False).returncode == EXIT_OUT_OPEN
+
+
+@pytest.mark.parametrize("bin_path", ALL_BINS, ids=["arm64", "neon_c", "scalar_c"])
+def test_exact_aliasing_guard_before_truncation(bin_path: pathlib.Path, tmp_path: pathlib.Path) -> None:
+    """Passing same file (directly OR via symlink) as input & output MUST exit 7 WITHOUT truncating input."""
+    orig = _valid_bsm_payload()
+    in_f = tmp_path / "chain.bin"
+    in_f.write_bytes(orig)
+
+    # Direct same path
+    rc1 = subprocess.run([str(bin_path), str(in_f), str(in_f)], check=False).returncode
+    assert rc1 == EXIT_ALIAS_GUARD
+    assert in_f.read_bytes() == orig, "Input file was modified/truncated on direct aliasing!"
+
+    # Symlink to same inode
+    link_f = tmp_path / "chain_link.bin"
+    os.symlink(in_f, link_f)
+    rc2 = subprocess.run([str(bin_path), str(in_f), str(link_f)], check=False).returncode
+    assert rc2 == EXIT_ALIAS_GUARD
+    assert in_f.read_bytes() == orig, "Input file was modified/truncated on symlink aliasing!"
+
+
+@pytest.mark.parametrize("bin_path", ALL_BINS, ids=["arm64", "neon_c", "scalar_c"])
+def test_exact_header_and_overflow_rejection(bin_path: pathlib.Path, tmp_path: pathlib.Path) -> None:
+    out_f = tmp_path / "out.bin"
+    bad_headers = [
+        struct.pack("<8Q", 0xDEADBEEF, 0, 1, 0, 64, 0, 0, 0) + b"\x00" * 64,        # bad magic
+        struct.pack("<8Q", MAGIC_IN, 4, 1, 0, 64, 0, 0, 0) + b"\x00" * 64,          # bad mode 4
+        struct.pack("<8Q", MAGIC_IN, 0, 0, 0, 64, 0, 0, 0),                         # N == 0
+        struct.pack("<8Q", MAGIC_IN, 0, MAX_N + 1, 0, 64, 0, 0, 0),                 # N > MAX_N
+        struct.pack("<8Q", MAGIC_IN, 0, (1 << 61) + 1, 0, 64, 0, 0, 0),             # 64-bit mul overflow N
+        struct.pack("<8Q", MAGIC_IN, 0, 1, 0, 0, 0, 0, 0) + b"\x00" * 64,           # max_iter == 0
+        struct.pack("<8Q", MAGIC_IN, 0, 1, 0, MAX_ITER_LIMIT + 1, 0, 0, 0) + b"\x00" * 64,  # max_iter > 256
+        _valid_bsm_payload()[:-8],                                                   # truncated payload
+        _valid_bsm_payload() + b"\x00" * 8,                                         # trailing garbage bytes
+    ]
+    for idx, payload in enumerate(bad_headers):
+        in_f = tmp_path / f"bad_hdr_{idx}.bin"
+        in_f.write_bytes(payload)
+        rc = subprocess.run([str(bin_path), str(in_f), str(out_f)], check=False).returncode
+        assert rc == EXIT_BAD_HEADER, f"{bin_path.name} case {idx} returned {rc}, expected {EXIT_BAD_HEADER}"
+
+
+@pytest.mark.parametrize("bin_path", ALL_BINS, ids=["arm64", "neon_c", "scalar_c"])
+@pytest.mark.parametrize("bad_val", [float("nan"), float("inf"), float("-inf")], ids=["nan", "pos_inf", "neg_inf"])
+def test_strict_finiteness_rejects_nan_and_infs(bin_path: pathlib.Path, bad_val: float, tmp_path: pathlib.Path) -> None:
+    """BOTH NaN and +/-Inf MUST exit EXIT_DOMAIN_ERR (8) in Mode 0, Mode 1, and Mode 3."""
+    out_f = tmp_path / "out.bin"
+
+    # Mode 3 probe
+    in3 = tmp_path / "m3.bin"
+    in3.write_bytes(pack_math_probe_input(np.array([0.0, bad_val])))
+    assert subprocess.run([str(bin_path), str(in3), str(out_f)], check=False).returncode == EXIT_DOMAIN_ERR
+
+    # Mode 0 & Mode 1 across each input column
+    for mode in (MODE_PRICE_GREEKS, MODE_IV_INVERT):
+        cols = [
+            np.array([100.0]), np.array([100.0]), np.array([0.5]), np.array([0.04]),
+            np.array([0.01]), np.array([0.20 if mode == MODE_PRICE_GREEKS else 6.0]),
+            np.array([1.0]), np.array([0.0]),
+        ]
+        for cidx in range(6):
+            mut = [c.copy() for c in cols]
+            mut[cidx][0] = bad_val
+            in_f = tmp_path / f"nf_{mode}_{cidx}.bin"
+            in_f.write_bytes(pack_contracts_input(mode, *mut))
+            rc = subprocess.run([str(bin_path), str(in_f), str(out_f)], check=False).returncode
+            assert rc == EXIT_DOMAIN_ERR, f"{bin_path.name} mode={mode} col={cidx} bad={bad_val}: rc={rc}"
+
+
+@pytest.mark.parametrize("bin_path", ALL_BINS, ids=["arm64", "neon_c", "scalar_c"])
+def test_domain_guards_and_bachelier_negative_allowed(bin_path: pathlib.Path, tmp_path: pathlib.Path) -> None:
+    out_f = tmp_path / "out.bin"
+    domain_bad_cases = [
+        # (sf, k, t, r, q, vp, w, md, mode)
+        (100.0, 100.0, 0.0, 0.04, 0.0, 0.2, 1.0, 0.0, MODE_PRICE_GREEKS),      # T == 0
+        (100.0, 100.0, -0.5, 0.04, 0.0, 0.2, 1.0, 0.0, MODE_PRICE_GREEKS),     # T < 0
+        (-10.0, 100.0, 0.5, 0.04, 0.0, 0.2, 1.0, 0.0, MODE_PRICE_GREEKS),      # S <= 0 for BSM
+        (100.0, 0.0, 0.5, 0.04, 0.0, 0.2, 1.0, 1.0, MODE_PRICE_GREEKS),        # K <= 0 for Black-76
+        (100.0, 100.0, 0.5, 0.04, 0.0, -0.01, 1.0, 0.0, MODE_PRICE_GREEKS),    # sigma < 0
+        (100.0, 100.0, 0.5, 0.04, 0.0, 0.2, 0.0, 0.0, MODE_PRICE_GREEKS),      # invalid is_call
+        (100.0, 100.0, 0.5, 0.04, 0.0, 0.2, 1.0, 3.0, MODE_PRICE_GREEKS),      # invalid model
+    ]
+    for idx, (sf, k, t, r, q, vp, w, md, mode) in enumerate(domain_bad_cases):
+        in_f = tmp_path / f"dom_{idx}.bin"
+        in_f.write_bytes(
+            pack_contracts_input(
+                mode,
+                np.array([sf]), np.array([k]), np.array([t]), np.array([r]),
+                np.array([q]), np.array([vp]), np.array([w]), np.array([md]),
+            )
+        )
+        rc = subprocess.run([str(bin_path), str(in_f), str(out_f)], check=False).returncode
+        assert rc == EXIT_DOMAIN_ERR, f"{bin_path.name} dom case {idx} returned {rc}, expected {EXIT_DOMAIN_ERR}"
+
+    # Confirm negative forward AND negative strike are explicitly ALLOWED for Bachelier (model == 2)
+    in_ok = tmp_path / "bach_neg.bin"
+    in_ok.write_bytes(
+        pack_contracts_input(
+            MODE_PRICE_GREEKS,
+            np.array([-25.0]), np.array([-30.0]), np.array([0.5]), np.array([-0.01]),
+            np.array([0.0]), np.array([15.0]), np.array([1.0]), np.array([2.0]),
+        )
+    )
+    assert subprocess.run([str(bin_path), str(in_ok), str(out_f)], check=False).returncode == EXIT_OK
