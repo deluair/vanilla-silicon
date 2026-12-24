@@ -7,9 +7,11 @@
     "spot": 1573.09,
     "days_to_expiry": 53.0,
     "maturity_years": 0.14520547945205478,
-    "rate": 0.0005,
-    "atm_parity_forward": 1568.4480723272839,
-    "atm_parity_div_yield": 0.020851824483579105,
+    "fred_dtb3_discount_rate": 0.0006,
+    "rate_convention": "FRED DTB3 3-Month Treasury Bill Secondary Market Rate on 2013-06-24 = 0.06% (0.0006, ACT/360 bank-discount basis, 91-day bill) converted to ACT/365 continuous yield: r = -(365/91)*ln(1 - 0.0006*91/360) = 0.00060838.",
+    "rate": 0.0006083794699427381,
+    "atm_parity_forward": 1568.4476544685333,
+    "atm_parity_div_yield": 0.02096203870146361,
     "n_strikes": 173,
     "n_contracts": 346
   },
@@ -18,7 +20,7 @@
     "btc_contracts": 1000,
     "eth_contracts": 773,
     "total_contracts": 1773,
-    "settlement_note": "Deribit BTC/ETH options are coin-settled (premiums quoted in BTC/ETH per 1 coin underlying). USD mark premium is computed as price_usd = mark_price_coin * underlying_price_usd on the matched futures contract (`underlying_index`), priced via Black-76 with r = 0."
+    "settlement_note": "Deribit BTC/ETH options are coin-settled (premiums quoted in BTC/ETH per 1 coin underlying). The `price_usd` column stores the forward-equivalent USD premium `mark_price_coin * underlying_price_usd` on the matched futures contract (`underlying_index`), which is the exact Black-76 normalization (r = 0) used by Deribit for IV; this is distinct from Deribit's displayed spot-index USD value `mark_price_coin * index_price`."
   },
   "citations": [
     "Black, F., & Scholes, M. (1973). The Pricing of Options and Corporate Liabilities. Journal of Political Economy, 81(3), 637-654.",
@@ -40,7 +42,7 @@
     {
       "file": "data/sp500_2013_06_24.csv",
       "size_bytes": 55263,
-      "sha256": "81bf32f294203bc342b2c813db0cd7651a452a54331c3f072fa021da1f44a0bc",
+      "sha256": "c86c7f12be56994dc667b262faa55132dabf8e9e05b62bc028c9b7b31f0c41ad",
       "rows": 346,
       "columns": 14,
       "description": "Derived Cboe S&P 500 option chain (173 strikes x calls+puts = 346 contracts)"
@@ -68,13 +70,19 @@
       "rows": 1773,
       "columns": 14,
       "snapshot_utc": "2026-12-24T14:27:43+00:00",
-      "description": "Cleaned live Deribit BTC+ETH European options with coin-settled premiums converted to USD"
+      "description": "Cleaned live Deribit BTC+ETH European options with forward-equivalent USD premiums (mark_price_coin * underlying_price_usd)"
     },
     {
       "file": "data/oracle_reference.json",
-      "size_bytes": 79262,
-      "sha256": "2a78d696dbdd5bded1fb0726e5151b9ceabe62247991ed2c05634f0515c73c0a",
+      "size_bytes": 79665,
+      "sha256": "899e06513c2cff312fdfb260a1639af12e71f7473fb3703d5ab13e272952cb40",
       "description": "Independent QuantLib 1.44.1 + SciPy brentq + 50-digit mpmath oracle receipts"
+    },
+    {
+      "file": "data/benchmark_results.json",
+      "size_bytes": 15082,
+      "sha256": "c17ef4795b871a14ec41bb4e866f2cc0239540da4ec2d368de0c72bb905e9506",
+      "description": "3-way interleaved native benchmark, direct Mode-3 ULP audit, and accuracy receipts with binary SHA-256 pins"
     }
   ]
 }

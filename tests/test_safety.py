@@ -1,11 +1,14 @@
-"""Deterministic exit-code, finiteness (NaN & +/-Inf), overflow, and (st_dev, st_ino) aliasing safety suite."""
+"""Deterministic exit-code, finiteness (NaN & +/-Inf), overflow, TOCTOU-free aliasing & write-error safety suite."""
 
 from __future__ import annotations
 
 import os
 import pathlib
+import resource
+import signal
 import struct
 import subprocess
+import time
 
 import numpy as np
 import pytest
@@ -18,9 +21,11 @@ from silicon.protocol import (
     EXIT_IN_IO,
     EXIT_OK,
     EXIT_OUT_OPEN,
+    EXIT_OUT_WRITE,
     MAGIC_IN,
     MAX_ITER_LIMIT,
     MAX_N,
+    MODE_CHAIN_ROUNDTRIP,
     MODE_IV_INVERT,
     MODE_PRICE_GREEKS,
     pack_contracts_input,
@@ -49,8 +54,25 @@ def _valid_bsm_payload() -> bytes:
     )
 
 
+def _large_iv_payload(n: int = 80_000) -> bytes:
+    """Create a ~20-30 ms IV workload for testing mid-compute TOCTOU output path swap."""
+    return pack_contracts_input(
+        MODE_IV_INVERT,
+        np.full(n, 100.0),
+        np.linspace(80.0, 120.0, n),
+        np.full(n, 1.0),
+        np.full(n, 0.03),
+        np.full(n, 0.01),
+        np.full(n, 12.0),
+        np.ones(n),
+        np.zeros(n),
+    )
+
+
 @pytest.mark.parametrize("bin_path", ALL_BINS, ids=["arm64", "neon_c", "scalar_c"])
-def test_exact_exit_codes_args_and_io(bin_path: pathlib.Path, tmp_path: pathlib.Path) -> None:
+def test_exact_exit_codes_args_io_and_induced_write_failure(
+    bin_path: pathlib.Path, tmp_path: pathlib.Path
+) -> None:
     # Bad argc -> exact EXIT_BAD_ARGS (1)
     assert subprocess.run([str(bin_path)], check=False).returncode == EXIT_BAD_ARGS
     assert subprocess.run([str(bin_path), "only_one"], check=False).returncode == EXIT_BAD_ARGS
@@ -68,25 +90,61 @@ def test_exact_exit_codes_args_and_io(bin_path: pathlib.Path, tmp_path: pathlib.
     in_f.write_bytes(_valid_bsm_payload())
     assert subprocess.run([str(bin_path), str(in_f), str(tmp_path / "no_such_dir" / "out.bin")], check=False).returncode == EXIT_OUT_OPEN
 
+    # Induced write failure via RLIMIT_FSIZE=0 + SIGXFSZ=SIG_IGN -> exact EXIT_OUT_WRITE (5)
+    def _limit_fsize() -> None:
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (0, resource.RLIM_INFINITY))
+
+    rc_write = subprocess.run(
+        [str(bin_path), str(in_f), str(tmp_path / "fsize_zero_out.bin")],
+        check=False,
+        preexec_fn=_limit_fsize,
+    ).returncode
+    assert rc_write == EXIT_OUT_WRITE, f"{bin_path.name} expected EXIT_OUT_WRITE (5), got {rc_write}"
+
 
 @pytest.mark.parametrize("bin_path", ALL_BINS, ids=["arm64", "neon_c", "scalar_c"])
-def test_exact_aliasing_guard_before_truncation(bin_path: pathlib.Path, tmp_path: pathlib.Path) -> None:
-    """Passing same file (directly OR via symlink) as input & output MUST exit 7 WITHOUT truncating input."""
+def test_exact_aliasing_guard_direct_symlink_hardlink_and_toctou_race(
+    bin_path: pathlib.Path, tmp_path: pathlib.Path
+) -> None:
+    """Direct path, symlink, hardlink, AND mid-compute TOCTOU swap MUST exit 7 WITHOUT truncating input."""
     orig = _valid_bsm_payload()
     in_f = tmp_path / "chain.bin"
     in_f.write_bytes(orig)
 
-    # Direct same path
+    # 1. Direct same path
     rc1 = subprocess.run([str(bin_path), str(in_f), str(in_f)], check=False).returncode
     assert rc1 == EXIT_ALIAS_GUARD
     assert in_f.read_bytes() == orig, "Input file was modified/truncated on direct aliasing!"
 
-    # Symlink to same inode
-    link_f = tmp_path / "chain_link.bin"
-    os.symlink(in_f, link_f)
-    rc2 = subprocess.run([str(bin_path), str(in_f), str(link_f)], check=False).returncode
+    # 2. Symlink to same inode
+    sym_f = tmp_path / "chain_sym.bin"
+    os.symlink(in_f, sym_f)
+    rc2 = subprocess.run([str(bin_path), str(in_f), str(sym_f)], check=False).returncode
     assert rc2 == EXIT_ALIAS_GUARD
     assert in_f.read_bytes() == orig, "Input file was modified/truncated on symlink aliasing!"
+
+    # 3. Hardlink to same inode
+    hard_f = tmp_path / "chain_hard.bin"
+    os.link(in_f, hard_f)
+    rc3 = subprocess.run([str(bin_path), str(in_f), str(hard_f)], check=False).returncode
+    assert rc3 == EXIT_ALIAS_GUARD
+    assert in_f.read_bytes() == orig, "Input file was modified/truncated on hardlink aliasing!"
+
+    # 4. Mid-compute TOCTOU race: out_path does NOT exist at process launch, then is linked to in_f
+    #    during the compute loop so only the post-open fstat(fd_out) guard (open without O_TRUNC!)
+    #    can catch it and protect in_f from truncation.
+    race_orig = _large_iv_payload(80_000)
+    race_in = tmp_path / "race_in.bin"
+    race_in.write_bytes(race_orig)
+    race_out = tmp_path / "race_out.bin"
+    proc = subprocess.Popen([str(bin_path), str(race_in), str(race_out)])
+    time.sleep(0.004)  # after initial open/stat64, well before 80k IV compute completes
+    if not race_out.exists():
+        os.link(race_in, race_out)
+    rc4 = proc.wait(timeout=15)
+    assert race_in.read_bytes() == race_orig, "TOCTOU race truncated input file!"
+    assert rc4 == EXIT_ALIAS_GUARD, f"{bin_path.name} mid-compute TOCTOU swap returned rc={rc4}, expected 7"
 
 
 @pytest.mark.parametrize("bin_path", ALL_BINS, ids=["arm64", "neon_c", "scalar_c"])
@@ -113,7 +171,7 @@ def test_exact_header_and_overflow_rejection(bin_path: pathlib.Path, tmp_path: p
 @pytest.mark.parametrize("bin_path", ALL_BINS, ids=["arm64", "neon_c", "scalar_c"])
 @pytest.mark.parametrize("bad_val", [float("nan"), float("inf"), float("-inf")], ids=["nan", "pos_inf", "neg_inf"])
 def test_strict_finiteness_rejects_nan_and_infs(bin_path: pathlib.Path, bad_val: float, tmp_path: pathlib.Path) -> None:
-    """BOTH NaN and +/-Inf MUST exit EXIT_DOMAIN_ERR (8) in Mode 0, Mode 1, and Mode 3."""
+    """BOTH NaN and +/-Inf MUST exit EXIT_DOMAIN_ERR (8) across Modes 0, 1, 2, 3 and ALL 8 columns."""
     out_f = tmp_path / "out.bin"
 
     # Mode 3 probe
@@ -121,14 +179,14 @@ def test_strict_finiteness_rejects_nan_and_infs(bin_path: pathlib.Path, bad_val:
     in3.write_bytes(pack_math_probe_input(np.array([0.0, bad_val])))
     assert subprocess.run([str(bin_path), str(in3), str(out_f)], check=False).returncode == EXIT_DOMAIN_ERR
 
-    # Mode 0 & Mode 1 across each input column
-    for mode in (MODE_PRICE_GREEKS, MODE_IV_INVERT):
+    # Modes 0, 1, 2 across ALL 8 input columns (including w col 6 and model col 7!)
+    for mode in (MODE_PRICE_GREEKS, MODE_IV_INVERT, MODE_CHAIN_ROUNDTRIP):
         cols = [
             np.array([100.0]), np.array([100.0]), np.array([0.5]), np.array([0.04]),
             np.array([0.01]), np.array([0.20 if mode == MODE_PRICE_GREEKS else 6.0]),
             np.array([1.0]), np.array([0.0]),
         ]
-        for cidx in range(6):
+        for cidx in range(8):
             mut = [c.copy() for c in cols]
             mut[cidx][0] = bad_val
             in_f = tmp_path / f"nf_{mode}_{cidx}.bin"

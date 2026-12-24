@@ -157,10 +157,11 @@ static inline void price_greeks_one(
             double intrinsic = w * (sf - K);
             double price = (intrinsic > 0.0) ? (D * intrinsic) : 0.0;
             double delta = (intrinsic > 0.0) ? (w * D) : 0.0;
+            double vega = (intrinsic == 0.0) ? (D * sqrtT * INV_SQRT_2PI) : 0.0;
             *out_price = price;
             *out_delta = delta;
             *out_gamma = 0.0;
-            *out_vega  = 0.0;
+            *out_vega  = vega;
             *out_theta = r * price;
             *out_rho   = -T * price;
             *out_vanna = 0.0;
@@ -192,15 +193,17 @@ static inline void price_greeks_one(
     /* BSM (model == 0) or Black-76 (model == 1) */
     double Dq = (model == MODEL_BSM) ? exp(-q * T) : D;
     if (v <= 0.0) {
-        double diff = w * (sf * Dq - K * D);
+        double sf_Dq = sf * Dq;
+        double diff = w * (sf_Dq - K * D);
         double price = (diff > 0.0) ? diff : 0.0;
         double itm = (diff > 0.0) ? 1.0 : 0.0;
+        double vega = (diff == 0.0) ? (sf_Dq * sqrtT * INV_SQRT_2PI) : 0.0;
         *out_price = price;
         *out_delta = itm * w * Dq;
         *out_gamma = 0.0;
-        *out_vega  = 0.0;
+        *out_vega  = vega;
         if (model == MODEL_BSM) {
-            *out_theta = itm * w * (q * sf * Dq - r * K * D);
+            *out_theta = itm * w * (q * sf_Dq - r * K * D);
             *out_rho   = itm * w * K * T * D;
         } else {
             *out_theta = r * price;
@@ -253,7 +256,7 @@ static inline void invert_iv_one(
         double scale = fabs(sf) > fabs(K) ? fabs(sf) : fabs(K);
         if (scale < 1.0) scale = 1.0;
         double arb_tol = 1e-12 * scale;
-        if (p_raw < p_int - arb_tol) {
+        if (p_raw < 0.0 || p_raw < p_int - arb_tol) {
             *out_sigma = NAN;
             *out_status = 1.0;
             *out_iters = 0.0;
@@ -347,7 +350,7 @@ static inline void invert_iv_one(
             v = v_next;
 
             if ((step <= 1e-15 * fmax(1.0, v) && err_rel <= 1e-14) ||
-                (hi - lo) <= 1e-15 * fmax(1.0, v)) {
+                ((hi - lo) <= 1e-14 * fmax(1e-300, v) && err_rel <= 1e-10)) {
                 converged = 1;
                 ++it;
                 break;
@@ -374,7 +377,7 @@ static inline void invert_iv_one(
     if (scale < 1.0) scale = 1.0;
     double arb_tol = 1e-12 * scale;
 
-    if (p_raw < p_int - arb_tol || p_raw >= p_max) {
+    if (p_raw < 0.0 || p_raw < p_int - arb_tol || p_raw >= p_max) {
         *out_sigma = NAN;
         *out_status = 1.0;
         *out_iters = 0.0;
@@ -401,7 +404,7 @@ static inline void invert_iv_one(
 
     int is_lower = (beta < b_c) && (x_abs > 0.0);
     double lo, hi, s;
-    double ln_beta = log(fmax(beta, 1e-300));
+    double ln_beta = log(fmax(beta, 4.9406564584124654e-324));
 
     if (is_lower) {
         lo = 0.0;
@@ -475,7 +478,7 @@ static inline void invert_iv_one(
         s = s_next;
 
         if ((step <= 1e-15 * fmax(1.0, s) && err_rel <= 1e-14) ||
-            (hi - lo) <= 1e-15 * fmax(1.0, s)) {
+            ((hi - lo) <= 1e-14 * fmax(1e-300, s) && err_rel <= 1e-10)) {
             converged = 1;
             ++it;
             break;
@@ -510,19 +513,26 @@ static int write_all(int fd, const void *buf, size_t len) {
 int main(int argc, char **argv) {
     if (argc != 3) return EXIT_BAD_ARGS;
 
-    int fd_in = open(argv[1], O_RDONLY);
+    int fd_in;
+    do {
+        fd_in = open(argv[1], O_RDONLY);
+    } while (fd_in < 0 && errno == EINTR);
     if (fd_in < 0) return EXIT_IN_IO;
 
     struct stat st_in, st_out;
-    if (fstat(fd_in, &st_in) != 0) {
+    int fstat_in_rc;
+    do {
+        fstat_in_rc = fstat(fd_in, &st_in);
+    } while (fstat_in_rc != 0 && errno == EINTR);
+    if (fstat_in_rc != 0) {
         close(fd_in);
         return EXIT_IN_IO;
     }
-    if (stat(argv[2], &st_out) == 0) {
-        if (st_in.st_dev == st_out.st_dev && st_in.st_ino == st_out.st_ino) {
-            close(fd_in);
-            return EXIT_ALIAS_GUARD;
-        }
+    /* Early static alias fast-fail; authoritative TOCTOU-free check runs on fd_out below */
+    if (stat(argv[2], &st_out) == 0 &&
+        st_in.st_dev == st_out.st_dev && st_in.st_ino == st_out.st_ino) {
+        close(fd_in);
+        return EXIT_ALIAS_GUARD;
     }
     if (st_in.st_size < (off_t)HEADER_BYTES) {
         close(fd_in);
@@ -676,7 +686,7 @@ int main(int argc, char **argv) {
             out_data[1 * N + i] = st;
             out_data[2 * N + i] = iters;
             out_data[3 * N + i] = resid;
-            if (st == 0.0 || st == 2.0) ++n_conv;
+            if (st == 0.0) ++n_conv;
             if (st == 1.0) ++n_arb;
             if (mode == MODE_CHAIN_ROUNDTRIP) {
                 if (st == 1.0) {
@@ -703,11 +713,42 @@ int main(int argc, char **argv) {
     ohdr[6] = n_conv;
     ohdr[7] = n_arb;
 
-    int fd_out = open(argv[2], O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    /* Open output WITHOUT O_TRUNC, fstat fd_out (fail closed), verify != (in_dev, in_ino), then ftruncate */
+    int fd_out;
+    do {
+        fd_out = open(argv[2], O_WRONLY | O_CREAT, 0644);
+    } while (fd_out < 0 && errno == EINTR);
     if (fd_out < 0) {
         munmap(out_buf, out_bytes);
         munmap(in_map, file_size);
         return EXIT_OUT_OPEN;
+    }
+    struct stat st_out_fd;
+    int fs_out_rc;
+    do {
+        fs_out_rc = fstat(fd_out, &st_out_fd);
+    } while (fs_out_rc != 0 && errno == EINTR);
+    if (fs_out_rc != 0) {
+        close(fd_out);
+        munmap(out_buf, out_bytes);
+        munmap(in_map, file_size);
+        return EXIT_OUT_OPEN;
+    }
+    if (st_out_fd.st_dev == st_in.st_dev && st_out_fd.st_ino == st_in.st_ino) {
+        close(fd_out);
+        munmap(out_buf, out_bytes);
+        munmap(in_map, file_size);
+        return EXIT_ALIAS_GUARD;
+    }
+    int tr_rc;
+    do {
+        tr_rc = ftruncate(fd_out, 0);
+    } while (tr_rc != 0 && errno == EINTR);
+    if (tr_rc != 0) {
+        close(fd_out);
+        munmap(out_buf, out_bytes);
+        munmap(in_map, file_size);
+        return EXIT_OUT_WRITE;
     }
     int wrc = write_all(fd_out, out_buf, out_bytes);
     close(fd_out);

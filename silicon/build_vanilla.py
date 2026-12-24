@@ -4,21 +4,22 @@
 Emits a standalone macOS Apple Silicon executable (`dist/vanilla_arm64`, <= 65,536 B)
 directly from pure-Python 32-bit AArch64 instruction words:
   - Zero C compiler, zero assembler, zero linker, zero libc/libm imports (`nm -u` empty)
-  - Direct XNU BSD syscalls (`svc #0x80`), `(st_dev, st_ino)` input==output aliasing guard
-    before `O_TRUNC`, strict IEEE-754 finiteness (`0x7FF`) + domain validation
+  - Direct XNU BSD syscalls (`svc #0x80`), TOCTOU-free descriptor-based `(st_dev, st_ino)`
+    input==output aliasing guard (open without `O_TRUNC` -> `fstat64` -> `ftruncate`),
+    strict IEEE-754 finiteness (`0x7FF`) + domain validation
   - Hardware `ISB` + `CNTVCT_EL0` / `CNTFRQ_EL0` compute-only cycle/tick timing
   - 2-wide NEON FP64 transcendentals:
-      * `_neon_exp_2d`  (Cody-Waite split + degree-13 Horner FMA -> <= 1 ULP)
-      * `_neon_log_2d`  (mantissa centered on [sqrt(1/2), sqrt(2)] + degree-19 odd Horner -> <= 2 ULP)
+      * `_neon_exp_2d`  (Cody-Waite split + degree-13 Horner FMA + split-k subnormals/overflow -> <= 1 ULP)
+      * `_neon_log_2d`  (subnormal-safe centered mantissa + degree-19 odd Horner -> <= 2 ULP)
       * `_neon_erfcx_2d` (Cody 1969 Table I/II + 36-step 2-wide Laplace CF + cancellation-free tail ratio)
       * `_neon_norm_pdf_cdf_2d` (1-FMA 106-bit Dekker exact-square + fused erfcx -> <= 3 ULP vs 50-digit mpmath)
   - Modes:
-      * Mode 0: Vectorized NEON `.2d` Pricing + all 8 Analytical Greeks
+      * Mode 0: Vectorized NEON `.2d` Pricing + 7 Analytical Greeks
                 (Price, Delta, Gamma, Vega, Theta, Rho, Vanna, Volga)
                 for Black-Scholes-Merton (1973), Black-76 Futures (1976), & Bachelier Normal (1900)
-      * Mode 1: Branch-free 2-wide NEON 3rd-order Householder + safeguarded bracket IV inversion
+      * Mode 1: SIMD-vectorized 2-wide NEON 3rd-order Householder + safeguarded bracket IV inversion
                 with strict no-arbitrage bounds & log-price deep-OTM formulation
-      * Mode 2: Full Chain Round-Trip (IV inversion -> Reprice + all 8 Analytical Greeks)
+      * Mode 2: Full Chain Round-Trip (IV inversion -> Reprice + 7 Analytical Greeks)
       * Mode 3: Direct binary ULP probe (`exp`, `log`, `phi`, `Phi`, `erfc`, `erfcx`)
 """
 
@@ -68,6 +69,8 @@ WS_N_CONV = 0x058
 WS_N_ARB = 0x060
 WS_IN_DATA = 0x068
 WS_OUT_DATA = 0x070
+WS_IN_DEV = 0x078
+WS_IN_INO = 0x080
 
 # Vector workspace slots [WS + 0x200 .. 0x7F0] (16-byte aligned, single-instruction ldr_q/str_q!)
 # Current contract pair inputs
@@ -160,12 +163,13 @@ def _vmov(asm: Arm64Asm, vd: int, vs: int) -> None:
 
 def _add_rodata_constants(asm: Arm64Asm) -> None:
     # 1. Table for _neon_exp_2d (16-byte aligned):
-    # [0]=-708, [16]=709, [32]=INV_LN2, [48]=LN2_HI, [64]=LN2_LO, [80]=1023 (int64x2),
-    # [96..304]=1/13!, 1/12!, ..., 1/1!, 1.0
+    # [0]=-746.0, [16]=709.782712893384, [32]=INV_LN2, [48]=LN2_HI, [64]=LN2_LO,
+    # [80]=1023 (int64x2), [96]=+Inf (u64x2), [112..320]=1/13!, ..., 1/1!, 1.0
     exp_tbl = bytearray()
-    for v in (-708.0, 709.0, INV_LN2, LN2_HI, LN2_LO):
+    for v in (-746.0, 709.782712893384, INV_LN2, LN2_HI, LN2_LO):
         exp_tbl.extend(struct.pack("<dd", v, v))
     exp_tbl.extend(struct.pack("<qq", 1023, 1023))
+    exp_tbl.extend(struct.pack("<QQ", 0x7FF0000000000000, 0x7FF0000000000000))
     for k in range(13, 0, -1):
         c = 1.0 / math.factorial(k)
         exp_tbl.extend(struct.pack("<dd", c, c))
@@ -173,11 +177,16 @@ def _add_rodata_constants(asm: Arm64Asm) -> None:
     asm.add_rodata("c_exp_tbl", bytes(exp_tbl), align=16)
 
     # 2. Table for _neon_log_2d:
-    # [0]=sqrt(1/2) bits, [16]=1.0, [32]=LN2, [48..192]=2/19..2/1
+    # [0]=sqrt(1/2) bits, [16]=1.0, [32]=LN2, [48]=DBL_MIN (2^-1022), [64]=2^54,
+    # [80]=54.0, [96]=-Inf, [112..256]=2/19..2/1
     log_tbl = bytearray()
     log_tbl.extend(struct.pack("<QQ", 0x3FE6A09E667F3BCD, 0x3FE6A09E667F3BCD))
     log_tbl.extend(struct.pack("<dd", 1.0, 1.0))
     log_tbl.extend(struct.pack("<dd", LN2, LN2))
+    log_tbl.extend(struct.pack("<QQ", 0x0010000000000000, 0x0010000000000000))
+    log_tbl.extend(struct.pack("<dd", float(1 << 54), float(1 << 54)))
+    log_tbl.extend(struct.pack("<dd", 54.0, 54.0))
+    log_tbl.extend(struct.pack("<QQ", 0xFFF0000000000000, 0xFFF0000000000000))
     for denom in (19, 17, 15, 13, 11, 9, 7, 5, 3, 1):
         c = 2.0 / denom
         log_tbl.extend(struct.pack("<dd", c, c))
@@ -255,6 +264,7 @@ def _add_rodata_constants(asm: Arm64Asm) -> None:
         ("K_1E15M", 1e-15),
         ("K_1E14M", 1e-14),
         ("K_1E12M", 1e-12),
+        ("K_1E10M", 1e-10),
         ("K_1E6M", 1e-6),
         ("K_099", 0.99),
         ("K_01", 0.1),
@@ -269,9 +279,10 @@ def _add_rodata_constants(asm: Arm64Asm) -> None:
     for _name, val in const_list:
         ctbl.extend(struct.pack("<dd", val, val))
     # Special bit-pattern vectors at end of table:
-    # index 35 = all-ones mask, index 36 = quiet NaN
+    # index 36 = all-ones mask, index 37 = quiet NaN, index 38 = DBL_TRUE_MIN (2^-1074)
     ctbl.extend(struct.pack("<QQ", 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF))
     ctbl.extend(struct.pack("<QQ", 0x7FF8000000000000, 0x7FF8000000000000))
+    ctbl.extend(struct.pack("<QQ", 0x0000000000000001, 0x0000000000000001))
     asm.add_rodata("c_const_tbl", bytes(ctbl), align=16)
 
     # Scalar constants for validation
@@ -311,6 +322,7 @@ K_OFF = {
             "K_1E15M",
             "K_1E14M",
             "K_1E12M",
+            "K_1E10M",
             "K_1E6M",
             "K_099",
             "K_01",
@@ -322,6 +334,7 @@ K_OFF = {
             "K_15",
             "K_ALLONES",
             "K_NAN",
+            "K_TRUE_MIN",
         ]
     )
 }
@@ -337,73 +350,101 @@ def _ldk(asm: Arm64Asm, vt: int, kreg: int, name: str) -> None:
 
 
 def _emit_neon_exp_2d(asm: Arm64Asm) -> None:
-    """v0.2d = exp(v0.2d) via Cody-Waite split + degree-13 Horner FMA (<= 1 ULP).
+    """v0.2d = exp(v0.2d) via Cody-Waite split + degree-13 Horner FMA + split-k scaling (<= 1 ULP).
 
+    Handles full IEEE-754 FP64 range including subnormals down to -745.13 and +Inf overflow above 709.78.
     Clobbers v0..v7, x9. Preserves v8..v31, x0..x8, x10..x28.
     """
     asm.label("_neon_exp_2d")
     asm.adr(9, "c_exp_tbl")
-    asm.ldr_q(1, 9, 0)   # -708.0
-    asm.ldr_q(2, 9, 16)  # +709.0
-    asm.fcmgt_2d(7, 1, 0)  # under = (-708.0 > x)
+    asm.ldr_q(1, 9, 0)   # -746.0
+    asm.ldr_q(2, 9, 16)  # +709.782712893384
+    asm.fcmgt_2d(7, 1, 0)  # under = (-746.0 > x)
+    asm.fcmgt_2d(6, 0, 2)  # over  = (x > 709.782712893384)
     asm.fmax_2d(0, 0, 1)
     asm.fmin_2d(0, 0, 2)
 
     asm.ldr_q(1, 9, 32)  # INV_LN2
     asm.fmul_2d(2, 0, 1)
     asm.frintn_2d(2, 2)  # kf
-    asm.fcvtns_2d(3, 2)  # ki
+    asm.fcvtns_2d(3, 2)  # ki in [-1076, +1024]
     asm.ldr_q(4, 9, 48)  # LN2_HI
     asm.ldr_q(5, 9, 64)  # LN2_LO
     asm.fmls_2d(0, 2, 4)
     asm.fmls_2d(0, 2, 5)  # r
 
-    asm.ldr_q(4, 9, 96)  # 1/13!
-    for off in range(112, 320, 16):
+    asm.ldr_q(4, 9, 112)  # 1/13!
+    for off in range(128, 336, 16):
         asm.ldr_q(5, 9, off)
         asm.fmla_2d(5, 4, 0)
         _vmov(asm, 4, 5)
 
-    asm.ldr_q(5, 9, 80)  # 1023
-    asm.add_2d(3, 3, 5)
-    asm.shl_2d(3, 3, 52)
-    asm.fmul_2d(0, 4, 3)
+    # Split k = k1 + k2 so both (k1+1023) and (k2+1023) stay strictly normal in [1, 2046],
+    # enabling exact hardware IEEE-754 subnormal rounding for k in [-1075, -1023]!
+    asm.sshr_2d(1, 3, 1)   # k1 = ki >> 1
+    asm.sub_2d(2, 3, 1)    # k2 = ki - k1
+    asm.ldr_q(5, 9, 80)    # 1023
+    asm.add_2d(1, 1, 5)
+    asm.shl_2d(1, 1, 52)   # 2^k1
+    asm.add_2d(2, 2, 5)
+    asm.shl_2d(2, 2, 52)   # 2^k2
+    asm.fmul_2d(0, 4, 1)
+    asm.fmul_2d(0, 0, 2)
 
-    asm.eor_v16b(1, 1, 1)
-    asm.bsl_v16b(7, 1, 0)
-    _vmov(asm, 0, 7)
+    asm.eor_v16b(1, 1, 1)  # 0.0
+    asm.bsl_v16b(7, 1, 0)  # under ? 0.0 : res
+    asm.ldr_q(2, 9, 96)    # +Inf
+    asm.bsl_v16b(6, 2, 7)  # over ? +Inf : v7
+    _vmov(asm, 0, 6)
     asm.ret()
 
 
 def _emit_neon_log_2d(asm: Arm64Asm) -> None:
-    """v0.2d = ln(v0.2d) via centered mantissa + degree-19 odd-series Horner (<= 2 ULP).
+    """v0.2d = ln(v0.2d) via subnormal-safe centered mantissa + degree-19 odd-series Horner (<= 2 ULP).
 
+    Handles positive subnormals via branchless 2^54 normalization and x == 0 -> -Inf.
     Clobbers v0..v7, x9. Preserves v8..v31, x0..x8, x10..x28.
     """
     asm.label("_neon_log_2d")
     asm.adr(9, "c_log_tbl")
-    asm.ldr_q(1, 9, 0)  # sqrt(1/2) bits
-    asm.sub_2d(2, 0, 1)
-    asm.sshr_2d(2, 2, 52)
-    asm.shl_2d(3, 2, 52)
-    asm.sub_2d(0, 0, 3)  # m
-    asm.scvtf_2d(2, 2)   # ef
+    asm.fcmeq_2d_zero(7, 0)  # is_zero = (x == 0.0)
+    asm.ldr_q(1, 9, 48)      # DBL_MIN (2^-1022)
+    asm.fcmgt_2d(2, 1, 0)    # is_sub = (DBL_MIN > x)
+    asm.ldr_q(3, 9, 64)      # 2^54
+    asm.fmul_2d(4, 0, 3)     # x * 2^54
+    _vmov(asm, 5, 2)
+    asm.bsl_v16b(5, 4, 0)    # x_norm
+    _vmov(asm, 0, 5)
+    asm.ldr_q(3, 9, 80)      # 54.0
+    asm.eor_v16b(4, 4, 4)    # 0.0
+    asm.bsl_v16b(2, 3, 4)    # e_bias = is_sub ? 54.0 : 0.0
 
-    asm.ldr_q(1, 9, 16)  # 1.0
+    asm.ldr_q(1, 9, 0)       # sqrt(1/2) bits
+    asm.sub_2d(3, 0, 1)
+    asm.sshr_2d(3, 3, 52)    # e
+    asm.shl_2d(4, 3, 52)
+    asm.sub_2d(0, 0, 4)      # m
+    asm.scvtf_2d(3, 3)       # ef_raw
+    asm.fsub_2d(2, 3, 2)     # ef = ef_raw - e_bias
+
+    asm.ldr_q(1, 9, 16)      # 1.0
     asm.fsub_2d(3, 0, 1)
     asm.fadd_2d(4, 0, 1)
-    asm.fdiv_2d(3, 3, 4)  # z
-    asm.fmul_2d(4, 3, 3)  # s = z^2
+    asm.fdiv_2d(3, 3, 4)     # z
+    asm.fmul_2d(4, 3, 3)     # s = z^2
 
-    asm.ldr_q(5, 9, 48)  # 2/19
-    for off in range(64, 208, 16):
+    asm.ldr_q(5, 9, 112)     # 2/19
+    for off in range(128, 272, 16):
         asm.ldr_q(6, 9, off)
         asm.fmla_2d(6, 5, 4)
         _vmov(asm, 5, 6)
 
-    asm.ldr_q(1, 9, 32)  # LN2
+    asm.ldr_q(1, 9, 32)      # LN2
     asm.fmul_2d(0, 2, 1)
     asm.fmla_2d(0, 5, 3)
+    asm.ldr_q(1, 9, 96)      # -Inf
+    asm.bsl_v16b(7, 1, 0)
+    _vmov(asm, 0, 7)
     asm.ret()
 
 
@@ -574,17 +615,16 @@ def _emit_neon_norm_pdf_cdf_2d(asm: Arm64Asm) -> None:
 
 
 # ==============================================================================
-# PART 2: VECTORIZED 2-WIDE PRICING & ALL 8 ANALYTICAL GREEKS
+# PART 2: VECTORIZED 2-WIDE PRICING & 7 ANALYTICAL GREEKS
 # ==============================================================================
 
 
 def _emit_price_greeks_2d(asm: Arm64Asm) -> None:
-    """Compute Price + 8 Analytical Greeks for 2 contracts in parallel (BSM / Black-76 / Bachelier).
+    """Compute Price + 7 Analytical Greeks for 2 contracts in parallel (BSM / Black-76 / Bachelier).
 
     Reads inputs from [WS + WS_IN_SF .. WS_IN_MD].
     Writes outputs to [WS + WS_OUT_PR .. WS_OUT_VL].
-    Preserves x19..x28, v8..v15 (saves/restores v8..v15 via stack? Wait: no caller expects v8..v15
-    across _price_greeks_2d, only x19..x28!). Let's still save FP/LR cleanly.
+    Preserves x19..x28, FP, LR.
     """
     asm.label("_price_greeks_2d")
     asm.stp_pre(FP, LR, SP, -16)
@@ -808,11 +848,19 @@ def _emit_price_greeks_2d(asm: Arm64Asm) -> None:
     _vmov(asm, 23, 20)
     asm.bsl_v16b(23, 18, 19)     # zrh
 
+    # Exact right-hand zero-vol ATM vega: (sf_Dq == k_D) ? sf_Dq * sqrt(T) / sqrt(2*pi) : 0
+    asm.fcmeq_2d_zero(19, 10)    # atm = (diff == 0.0)
+    asm.ldr_q(16, WS, WS_T2V)    # sqrtT
+    asm.fmul_2d(16, 8, 16)       # sf_Dq * sqrtT
+    _ldk(asm, 18, 13, "K_INV_SQRT_2PI")
+    asm.fmul_2d(16, 16, 18)      # sf_Dq * sqrtT / sqrt(2*pi)
+    asm.bsl_v16b(19, 16, 12)     # zvg
+
     for slot, zreg in (
         (WS_OUT_PR, 13),
         (WS_OUT_DL, 15),
         (WS_OUT_GM, 12),
-        (WS_OUT_VG, 12),
+        (WS_OUT_VG, 19),
         (WS_OUT_TH, 21),
         (WS_OUT_RH, 23),
         (WS_OUT_VN, 12),
@@ -920,7 +968,14 @@ def _emit_price_greeks_2d(asm: Arm64Asm) -> None:
     asm.fmul_2d(7, 18, 3)
     asm.fneg_2d(7, 7)            # zrh = -T * zp
 
-    for dst, zreg in ((22, 3), (23, 5), (25, 1), (26, 1), (27, 6), (28, 7), (29, 1), (30, 1)):
+    # Exact right-hand zero-vol ATM vega for Bachelier: (sf == K) ? D * sqrt(T) / sqrt(2*pi) : 0
+    asm.fcmeq_2d_zero(4, 11)     # atm = (wd == 0.0)
+    asm.fmul_2d(2, 14, 15)       # D * sqrtT
+    _ldk(asm, 0, 13, "K_INV_SQRT_2PI")
+    asm.fmul_2d(2, 2, 0)         # D * sqrtT / sqrt(2*pi)
+    asm.bsl_v16b(4, 2, 1)        # zvg
+
+    for dst, zreg in ((22, 3), (23, 5), (25, 1), (26, 4), (27, 6), (28, 7), (29, 1), (30, 1)):
         _vmov(asm, 2, 31)
         asm.bsl_v16b(2, zreg, dst)
         _vmov(asm, dst, 2)
@@ -950,12 +1005,12 @@ def _emit_price_greeks_2d(asm: Arm64Asm) -> None:
 
 
 # ==============================================================================
-# PART 3: BRANCH-FREE 2-WIDE NEON HOUSEHOLDER-3 IV INVERSION (BS/B76 & BACHELIER)
+# PART 3: SIMD-VECTORIZED 2-WIDE NEON HOUSEHOLDER-3 IV INVERSION (BS/B76 & BACHELIER)
 # ==============================================================================
 
 
 def _emit_invert_iv_bs_2d(asm: Arm64Asm) -> None:
-    """2-wide NEON branch-free 3rd-order Householder + safeguarded bracket IV inversion (BSM & Black-76).
+    """2-wide NEON SIMD-vectorized 3rd-order Householder + safeguarded bracket IV inversion (BSM & Black-76).
 
     Inputs in [WS + WS_IN_SF .. WS_IN_MD], max_iter in [WS + WS_MAX_ITER].
     Outputs in [WS + WS_IV_SIG .. WS_IV_RES].
@@ -1014,9 +1069,11 @@ def _emit_invert_iv_bs_2d(asm: Arm64Asm) -> None:
     asm.fmul_2d(0, 0, 1)        # arb_tol
     asm.fsub_2d(0, 6, 0)        # p_int - arb_tol
 
-    # is_arb = (p_raw < p_int - arb_tol) || (p_raw >= p_max)
+    # is_arb = (p_raw < 0.0) || (p_raw < p_int - arb_tol) || (p_raw >= p_max)
     asm.fcmgt_2d(1, 0, 2)       # p_int - arb_tol > p_raw
     asm.fcmge_2d(0, 2, 7)       # p_raw >= p_max
+    asm.orr_v16b(1, 1, 0)
+    asm.fcmlt_2d_zero(0, 2)     # p_raw < 0.0 (strict negative-premium rejection!)
     asm.orr_v16b(1, 1, 0)       # is_arb -> v1
     asm.str_q(1, WS, WS_T3V)    # WS_T3V = is_arb
 
@@ -1029,14 +1086,14 @@ def _emit_invert_iv_bs_2d(asm: Arm64Asm) -> None:
     asm.orr_v16b(7, 1, 0)
     asm.not_v16b(11, 7)         # v11 = active
 
-    # tau = max(p_raw - p_int, tiny) -> WS_T5V; sfk = sqrt(F*K)
+    # tau = max(p_raw - p_int, DBL_TRUE_MIN); beta_raw = max(tau / sfk, DBL_TRUE_MIN) for subnormal-exact ln_beta!
     asm.fsub_2d(0, 2, 6)
-    _ldk(asm, 1, 13, "K_TINY")
-    asm.fmax_2d(0, 0, 1)        # tau
+    _ldk(asm, 1, 13, "K_TRUE_MIN")
+    asm.fmax_2d(0, 0, 1)        # tau_sub
     asm.fmul_2d(2, 3, 4)
     asm.fsqrt_2d(2, 2)          # sfk
     asm.fdiv_2d(0, 0, 2)
-    asm.fmax_2d(0, 0, 1)        # beta -> WS_T5V
+    asm.fmax_2d(0, 0, 1)        # beta (subnormal-safe down to 2^-1074!) -> WS_T5V
     asm.str_q(0, WS, WS_T5V)
 
     # x_abs = |ln(F/K)| -> v15 (persistent!)
@@ -1197,8 +1254,7 @@ def _emit_invert_iv_bs_2d(asm: Arm64Asm) -> None:
     asm.eor_v16b(12, 12, 12)    # conv_mask = 0
     asm.eor_v16b(13, 13, 13)    # iters = 0.0
 
-    # ---- Householder-3 Loop (x19 preserved! Use x20? Wait: preserve x19..x28, use x14 as loop counter!) ----
-    # Wait: _neon_exp_2d / _neon_log_2d / _neon_erfcx_2d only clobber x9..x12! So x14/x15 are SAFE across all calls!
+    # Householder-3 Loop: x14 holds remaining iterations (math calls only clobber x9..x12).
     asm.ldr(14, WS, WS_MAX_ITER)
 
     asm.label("_iv_bs_loop")
@@ -1390,6 +1446,8 @@ def _emit_invert_iv_bs_2d(asm: Arm64Asm) -> None:
     asm.fabs_2d(5, 27)
     asm.fabs_2d(6, 29)
     asm.ldr_q(7, WS, WS_T5V)    # beta
+    _ldk(asm, 16, 13, "K_TINY")
+    asm.fmax_2d(7, 7, 16)
     asm.fdiv_2d(6, 6, 7)
     _vmov(asm, 4, 14)
     asm.bsl_v16b(4, 5, 6)       # err_rel
@@ -1447,16 +1505,23 @@ def _emit_invert_iv_bs_2d(asm: Arm64Asm) -> None:
     asm.bsl_v16b(21, 20, 13)
     _vmov(asm, 13, 21)          # iters
 
-    # Convergence check: (step <= 1e-15*max(1,s) && err_rel <= 1e-14) || (hi - lo <= 1e-15*max(1,s))
+    # Convergence check: (step <= 1e-15*max(1,s) && err_rel <= 1e-14)
+    #                 || (hi - lo <= 1e-14*max(tiny,s) && err_rel <= 1e-10)
     asm.fmax_2d(20, 6, 8)
     _ldk(asm, 21, 13, "K_1E15M")
-    asm.fmul_2d(20, 21, 20)     # tol
-    asm.fcmge_2d(21, 20, 19)    # tol >= step
+    asm.fmul_2d(20, 21, 20)     # tol_step
+    asm.fcmge_2d(21, 20, 19)    # tol_step >= step
     _ldk(asm, 22, 13, "K_1E14M")
-    asm.fcmge_2d(22, 22, 4)     # 1e-14 >= err_rel
-    asm.and_v16b(21, 21, 22)
+    asm.fcmge_2d(23, 22, 4)     # 1e-14 >= err_rel
+    asm.and_v16b(21, 21, 23)
+    _ldk(asm, 23, 13, "K_TINY")
+    asm.fmax_2d(23, 23, 8)
+    asm.fmul_2d(23, 22, 23)     # tol_brack = 1e-14 * max(tiny, s)
     asm.fsub_2d(22, 10, 9)      # hi - lo
-    asm.fcmge_2d(22, 20, 22)    # tol >= hi - lo
+    asm.fcmge_2d(22, 23, 22)    # tol_brack >= hi - lo
+    _ldk(asm, 23, 13, "K_1E10M")
+    asm.fcmge_2d(23, 23, 4)     # 1e-10 >= err_rel
+    asm.and_v16b(22, 22, 23)
     asm.orr_v16b(21, 21, 22)
     asm.and_v16b(21, 21, 11)    # newly_conv
     asm.orr_v16b(12, 12, 21)    # conv_mask |= newly_conv
@@ -1517,7 +1582,7 @@ def _emit_invert_iv_bs_2d(asm: Arm64Asm) -> None:
 
 
 def _emit_invert_iv_bach_2d(asm: Arm64Asm) -> None:
-    """2-wide NEON branch-free 3rd-order Householder + safeguarded bracket IV inversion (Bachelier Normal).
+    """2-wide NEON SIMD-vectorized 3rd-order Householder + safeguarded bracket IV inversion (Bachelier Normal).
 
     Inputs in [WS + WS_IN_SF .. WS_IN_MD], max_iter in [WS + WS_MAX_ITER].
     Outputs in [WS + WS_IV_SIG .. WS_IV_RES].
@@ -1560,15 +1625,19 @@ def _emit_invert_iv_bach_2d(asm: Arm64Asm) -> None:
     asm.fmul_2d(1, 1, 0)        # arb_tol
     asm.fsub_2d(1, 6, 1)        # p_int - arb_tol
 
-    asm.fcmgt_2d(3, 1, 2)       # is_arb = (p_raw < p_int - arb_tol)
+    # is_arb = (p_raw < 0.0) || (p_raw < p_int - arb_tol)
+    asm.fcmgt_2d(3, 1, 2)       # p_raw < p_int - arb_tol
+    asm.fcmlt_2d_zero(1, 2)     # p_raw < 0.0 (strict negative-premium rejection!)
+    asm.orr_v16b(3, 3, 1)       # is_arb -> v3
     asm.str_q(3, WS, WS_T3V)
     asm.fcmge_2d(4, 6, 2)       # p_raw <= p_int
     asm.bic_v16b(4, 4, 3)       # is_int
     asm.str_q(4, WS, WS_T4V)
 
     asm.fsub_2d(5, 2, 6)
-    _ldk(asm, 7, 13, "K_TINY")
-    asm.fmax_2d(5, 5, 7)        # tau -> WS_T5V
+    asm.str_q(5, WS, WS_T7V)    # unclamped tau_raw for exact tiny-premium ATM closed form
+    _ldk(asm, 7, 13, "K_TRUE_MIN")
+    asm.fmax_2d(5, 5, 7)        # tau (subnormal-safe down to 2^-1074!) -> WS_T5V
     asm.str_q(5, WS, WS_T5V)
 
     _ldk(asm, 1, 13, "K_1E15M")
@@ -1582,6 +1651,7 @@ def _emit_invert_iv_bach_2d(asm: Arm64Asm) -> None:
     asm.not_v16b(11, 2)         # v11 = active
     _vmov(asm, 12, 1)           # v12 = conv_mask (starts with is_atm!)
 
+    _ldk(asm, 7, 13, "K_TINY")
     asm.fmax_2d(15, 15, 7)      # v15 = m_safe = max(m, tiny)
     _ldk(asm, 0, 13, "K_BACH_THRESH")
     asm.fmul_2d(0, 0, 15)
@@ -1651,7 +1721,8 @@ def _emit_invert_iv_bach_2d(asm: Arm64Asm) -> None:
     asm.ldr_q(2, WS, WS_T10V)   # v_lo_init
     _vmov(asm, 8, 14)
     asm.bsl_v16b(8, 2, 5)       # v
-    # ATM exact solution: v = tau * sqrt(2pi)
+    # ATM exact solution: v = tau_raw * sqrt(2pi) (unclamped so tiny premiums match Scalar-C!)
+    asm.ldr_q(0, WS, WS_T7V)
     asm.fmul_2d(2, 0, 3)
     asm.ldr_q(4, WS, WS_T6V)    # is_atm
     asm.bsl_v16b(4, 2, 8)
@@ -1809,6 +1880,8 @@ def _emit_invert_iv_bach_2d(asm: Arm64Asm) -> None:
     asm.fabs_2d(5, 27)
     asm.fabs_2d(6, 29)
     asm.ldr_q(7, WS, WS_T5V)    # tau
+    _ldk(asm, 16, 13, "K_TINY")
+    asm.fmax_2d(7, 7, 16)
     asm.fdiv_2d(6, 6, 7)
     _vmov(asm, 4, 14)
     asm.bsl_v16b(4, 5, 6)       # err_rel
@@ -1864,13 +1937,19 @@ def _emit_invert_iv_bach_2d(asm: Arm64Asm) -> None:
 
     asm.fmax_2d(20, 6, 8)
     _ldk(asm, 21, 13, "K_1E15M")
-    asm.fmul_2d(20, 21, 20)
+    asm.fmul_2d(20, 21, 20)     # tol_step
     asm.fcmge_2d(21, 20, 19)
     _ldk(asm, 22, 13, "K_1E14M")
-    asm.fcmge_2d(22, 22, 4)
-    asm.and_v16b(21, 21, 22)
+    asm.fcmge_2d(23, 22, 4)
+    asm.and_v16b(21, 21, 23)
+    _ldk(asm, 23, 13, "K_TINY")
+    asm.fmax_2d(23, 23, 8)
+    asm.fmul_2d(23, 22, 23)     # tol_brack = 1e-14 * max(tiny, v)
     asm.fsub_2d(22, 10, 9)
-    asm.fcmge_2d(22, 20, 22)
+    asm.fcmge_2d(22, 23, 22)
+    _ldk(asm, 23, 13, "K_1E10M")
+    asm.fcmge_2d(23, 23, 4)
+    asm.and_v16b(22, 22, 23)
     asm.orr_v16b(21, 21, 22)
     asm.and_v16b(21, 21, 11)
     asm.orr_v16b(12, 12, 21)
@@ -2095,10 +2174,11 @@ def build_vanilla_binary(out_path: pathlib.Path | None = None) -> dict:
     emit_mmap_anon(asm, 1, WS, err_code=EXIT_MMAP_FAIL)
     asm.str(20, WS, WS_OUT_PATH)
 
-    # Open input, fstat64, check (st_dev, st_ino) aliasing vs out_path BEFORE O_TRUNC, mmap RO
+    # Open input, fstat64, save (st_dev, st_ino), early-check static alias, mmap RO
     asm.mov(0, 19)
     asm.mov(1, 20)
     asm.movz(2, HEADER_BYTES)
+    asm.add_imm(3, WS, WS_IN_DEV)
     asm.bl("_open_check_mmap_ro")
     asm.str(0, WS, WS_IN_MAP)     # x0 = in_map
     asm.str(1, WS, WS_FILE_SIZE)  # x1 = file_size
@@ -2421,14 +2501,12 @@ def build_vanilla_binary(out_path: pathlib.Path | None = None) -> dict:
         asm.bl("_store_pair")
         asm.add(20, 20, 27)
 
-    # Tally n_conv (status == 0 or 2) and n_arb (status == 1) for valid lane(s)
+    # Tally n_conv (status == 0 ONLY: iteratively solved) and n_arb (status == 1) for valid lane(s)
     asm.ldr(14, WS, WS_N_CONV)
     asm.ldr(15, WS, WS_N_ARB)
     asm.ldr_d(0, WS, WS_IV_ST)     # lane 0 status
     asm.fcvtzs_x_d(9, 0)
     asm.cbz(9, "_m12_c0")
-    asm.cmp_imm(9, 2)
-    asm.b_cond("eq", "_m12_c0")
     asm.cmp_imm(9, 1)
     asm.b_cond("ne", "_m12_l1")
     asm.add_imm(15, 15, 1)
@@ -2443,8 +2521,6 @@ def build_vanilla_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.ldr_d(0, WS, WS_IV_ST + 8)  # lane 1 status
     asm.fcvtzs_x_d(9, 0)
     asm.cbz(9, "_m12_c1")
-    asm.cmp_imm(9, 2)
-    asm.b_cond("eq", "_m12_c1")
     asm.cmp_imm(9, 1)
     asm.b_cond("ne", "_m12_cnt_done")
     asm.add_imm(15, 15, 1)
@@ -2519,6 +2595,8 @@ def build_vanilla_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.ldr(0, WS, WS_OUT_PATH)
     asm.mov(1, 21)
     asm.ldr(2, WS, WS_OUT_BYTES)
+    asm.ldr(3, WS, WS_IN_DEV)
+    asm.ldr(4, WS, WS_IN_INO)
     asm.bl("_write_file")
     emit_exit(asm, 0)
 

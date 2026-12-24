@@ -45,18 +45,25 @@ REQUIRED_NEON_OPCODES = (
 
 
 def test_manifest_sha256_readonly() -> None:
-    assert MANIFEST.is_file(), f"Missing manifest: {MANIFEST}"
-    data = json.loads(MANIFEST.read_text(encoding="utf-8"))
-    files = data.get("files", [])
-    assert len(files) >= 5, f"Expected >= 5 pinned files in manifest, got {len(files)}"
-    for entry in files:
-        p = ROOT / entry["file"]
-        assert p.is_file(), f"Missing manifest file: {p}"
+    proc = subprocess.run(
+        ["python3", str(ROOT / "scripts" / "fetch_data.py"), "--verify"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"fetch_data.py --verify failed:\n{proc.stderr}"
+
+
+def test_benchmark_receipt_binary_hashes_match_disk() -> None:
+    bench = json.loads((ROOT / "data" / "benchmark_results.json").read_text(encoding="utf-8"))
+    for key in ("arm64", "neon_c", "scalar_c"):
+        entry = bench["binaries"][key]
+        p = ROOT / entry["path"]
+        assert p.is_file(), f"Missing binary {p}"
         raw = p.read_bytes()
-        assert len(raw) == entry["size_bytes"], f"Size mismatch for {entry['file']}"
-        assert hashlib.sha256(raw).hexdigest() == entry["sha256"], f"SHA-256 mismatch for {entry['file']}"
-        if p.suffix.lower() in {".csv", ".json", ".txt", ".md"}:
-            assert b"\r\n" not in raw, f"CRLF found in LF-pinned file {entry['file']}"
+        assert len(raw) == entry["size_bytes"], f"{key} size mismatch: disk={len(raw)} vs json={entry['size_bytes']}"
+        actual_sha = hashlib.sha256(raw).hexdigest()
+        assert actual_sha == entry["sha256"], f"{key} SHA-256 mismatch: disk={actual_sha} vs json={entry['sha256']}"
 
 
 def test_binary_exists_and_under_64kib() -> None:

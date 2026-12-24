@@ -34,6 +34,21 @@ test "$ANY_X18" -eq 0
 test "$BAD_SP" -eq 0
 test "$BAD_LONG" -eq 0
 
+echo "=== Gate 3b: Verify Rebuilt Binary SHA-256 Hashes Match data/benchmark_results.json 1:1 ==="
+python3 - <<'PY'
+import hashlib, json, pathlib, sys
+root = pathlib.Path(".")
+bench = json.loads((root / "data" / "benchmark_results.json").read_text(encoding="utf-8"))
+for key in ("arm64", "neon_c", "scalar_c"):
+    e = bench["binaries"][key]
+    p = root / e["path"]
+    sha = hashlib.sha256(p.read_bytes()).hexdigest()
+    if sha != e["sha256"]:
+        print(f"ERROR: {key} ({e['path']}) SHA-256 mismatch: disk={sha} vs receipt={e['sha256']}", file=sys.stderr)
+        sys.exit(1)
+    print(f"  {key:8s} ({e['path']}): {p.stat().st_size:,} B sha256={sha[:16]}... MATCH")
+PY
+
 echo "=== Gate 4: Full Parity (QuantLib + SciPy + 50-Digit mpmath), ULP & Safety Pytest Suite ==="
 PYTHONPATH="$ROOT" uv run --with pytest --with numpy --with pandas --with scipy --with mpmath --with QuantLib pytest -v tests/
 
