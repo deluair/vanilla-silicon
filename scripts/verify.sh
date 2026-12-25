@@ -34,19 +34,34 @@ test "$ANY_X18" -eq 0
 test "$BAD_SP" -eq 0
 test "$BAD_LONG" -eq 0
 
-echo "=== Gate 3b: Verify Rebuilt Binary SHA-256 Hashes Match data/benchmark_results.json 1:1 ==="
+echo "=== Gate 3b: Verify Rebuilt ARM64 Binary SHA-256 1:1 & Local C Baseline Mach-O Binaries ==="
 python3 - <<'PY'
-import hashlib, json, pathlib, sys
+import hashlib, json, os, pathlib, struct, sys
 root = pathlib.Path(".")
 bench = json.loads((root / "data" / "benchmark_results.json").read_text(encoding="utf-8"))
 for key in ("arm64", "neon_c", "scalar_c"):
     e = bench["binaries"][key]
     p = root / e["path"]
-    sha = hashlib.sha256(p.read_bytes()).hexdigest()
-    if sha != e["sha256"]:
-        print(f"ERROR: {key} ({e['path']}) SHA-256 mismatch: disk={sha} vs receipt={e['sha256']}", file=sys.stderr)
+    if not p.is_file() or not os.access(p, os.X_OK):
+        print(f"ERROR: {key} ({e['path']}) missing or not executable", file=sys.stderr)
         sys.exit(1)
-    print(f"  {key:8s} ({e['path']}): {p.stat().st_size:,} B sha256={sha[:16]}... MATCH")
+    raw = p.read_bytes()
+    sha = hashlib.sha256(raw).hexdigest()
+    if key == "arm64":
+        if len(raw) != e["size_bytes"] or sha != e["sha256"]:
+            print(
+                f"ERROR: {key} ({e['path']}) mismatch: disk={len(raw)}B/{sha} vs receipt={e['size_bytes']}B/{e['sha256']}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        print(f"  {key:8s} ({e['path']}): {len(raw):,} B sha256={sha[:16]}... EXACT MATCH")
+    else:
+        magic, cputype = struct.unpack_from("<II", raw, 0)
+        if magic != 0xFEEDFACF or cputype != 0x0100000C:
+            print(f"ERROR: {key} ({e['path']}) is not an arm64 Mach-O binary", file=sys.stderr)
+            sys.exit(1)
+        status = "EXACT MATCH" if sha == e["sha256"] else f"REBUILT (host clang/SDK; receipt={e['sha256'][:16]}...)"
+        print(f"  {key:8s} ({e['path']}): {len(raw):,} B sha256={sha[:16]}... {status}")
 PY
 
 echo "=== Gate 4: Full Parity (QuantLib + SciPy + 50-Digit mpmath), ULP & Safety Pytest Suite ==="

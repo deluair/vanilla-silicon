@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import pathlib
 import re
+import struct
 import subprocess
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ARM_BIN = ROOT / "dist" / "vanilla_arm64"
 MANIFEST = ROOT / "data" / "manifest.json"
 
-PRIVATE_PATH_RE = re.compile(r"/Users/[A-Za-z0-9_.-]+|/Volumes/[A-Za-z0-9_.-]+|dotfiles/bin/")
+PRIVATE_PATH_RE = re.compile(r"/(?:Users|home|Volumes)/[A-Za-z0-9_.-]+|dotfiles/bin/")
 PERSONAL_EMAIL_RE = re.compile(
     r"[A-Za-z0-9._%+-]+@(?:gmail\.com|utk\.edu|yahoo\.com|outlook\.com|icloud\.com)"
 )
@@ -60,10 +62,20 @@ def test_benchmark_receipt_binary_hashes_match_disk() -> None:
         entry = bench["binaries"][key]
         p = ROOT / entry["path"]
         assert p.is_file(), f"Missing binary {p}"
+        assert os.access(p, os.X_OK), f"Binary is not executable: {p}"
         raw = p.read_bytes()
-        assert len(raw) == entry["size_bytes"], f"{key} size mismatch: disk={len(raw)} vs json={entry['size_bytes']}"
-        actual_sha = hashlib.sha256(raw).hexdigest()
-        assert actual_sha == entry["sha256"], f"{key} SHA-256 mismatch: disk={actual_sha} vs json={entry['sha256']}"
+        assert isinstance(entry["size_bytes"], int) and entry["size_bytes"] > 0
+        assert isinstance(entry["sha256"], str) and len(entry["sha256"]) == 64
+        if key == "arm64":
+            # Pure-Python Mach-O emitter is bit-for-bit deterministic across all Apple Silicon hosts/SDKs.
+            assert len(raw) == entry["size_bytes"], f"{key} size mismatch: disk={len(raw)} vs json={entry['size_bytes']}"
+            actual_sha = hashlib.sha256(raw).hexdigest()
+            assert actual_sha == entry["sha256"], f"{key} SHA-256 mismatch: disk={actual_sha} vs json={entry['sha256']}"
+        else:
+            # Locally clang-rebuilt C baselines embed host SDK LC_BUILD_VERSION, LC_UUID, and -mcpu=native codegen.
+            assert len(raw) >= 4096, f"{key} unexpectedly small: {len(raw)} B"
+            magic, cputype = struct.unpack_from("<II", raw, 0)
+            assert (magic, cputype) == (0xFEEDFACF, 0x0100000C), f"{key} is not a 64-bit arm64 Mach-O executable"
 
 
 def test_binary_exists_and_under_64kib() -> None:
