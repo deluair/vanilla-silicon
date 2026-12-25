@@ -80,8 +80,8 @@
     },
     {
       "file": "data/benchmark_results.json",
-      "size_bytes": 15082,
-      "sha256": "c17ef4795b871a14ec41bb4e866f2cc0239540da4ec2d368de0c72bb905e9506",
+      "size_bytes": 15150,
+      "sha256": "29537009637073835e6159a2ea5344414886ff7c578bf6c43fb7229f46a468d1",
       "description": "3-way interleaved native benchmark, direct Mode-3 ULP audit, and accuracy receipts with binary SHA-256 pins"
     }
   ]

@@ -787,6 +787,10 @@ class Arm64Asm:
         defgh = imm8 & 0x1F
         self.emit(0x4F00E400 | (abc << 16) | (defgh << 5) | _check_vec(vd))
 
+    def movi_2d_zero(self, vd: int) -> None:
+        """MOVI Vd.2D, #0 (zero-latency rename zero-idiom on Apple Silicon, avoiding EOR false dep)."""
+        self.emit(0x6F00E400 | _check_vec(vd))
+
     def dup_v8h_gp(self, vd: int, rn: int) -> None:
         """DUP Vd.8H, Wn (broadcast 16-bit GP value across 8 int16 lanes)."""
         self.emit(0x4E020C00 | (_check_reg(rn) << 5) | _check_vec(vd))
@@ -951,6 +955,14 @@ class Arm64Asm:
     def bsl_v16b(self, vd: int, vn: int, vm: int) -> None:
         """BSL Vd.16B, Vn.16B, Vm.16B (bitwise select: Vd = (Vd & Vn) | (~Vd & Vm))."""
         self.emit(0x6E601C00 | (_check_vec(vm) << 16) | (_check_vec(vn) << 5) | _check_vec(vd))
+
+    def bit_v16b(self, vd: int, vn: int, vm: int) -> None:
+        """BIT Vd.16B, Vn.16B, Vm.16B (bitwise insert if true: Vd = (Vm & Vn) | (~Vm & Vd))."""
+        self.emit(0x6EA01C00 | (_check_vec(vm) << 16) | (_check_vec(vn) << 5) | _check_vec(vd))
+
+    def bif_v16b(self, vd: int, vn: int, vm: int) -> None:
+        """BIF Vd.16B, Vn.16B, Vm.16B (bitwise insert if false: Vd = (~Vm & Vn) | (Vm & Vd))."""
+        self.emit(0x6EE01C00 | (_check_vec(vm) << 16) | (_check_vec(vn) << 5) | _check_vec(vd))
 
     def mrs_cntvct(self, xd: int) -> None:
         """MRS Xd, CNTVCT_EL0 (read Apple Silicon virtual tick counter)."""
