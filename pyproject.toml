@@ -1,0 +1,41 @@
+[project]
+name = "vanilla-silicon"
+version = "1.0.0"
+description = "Raw Apple Silicon ARM64 + 128-bit NEON FP64 Black-Scholes-Merton, Black-76 & Bachelier option pricing, Greeks, and Householder-3 IV inversion"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.optional-dependencies]
+verify = [
+    "pytest>=9.0,<10",
+    "numpy>=2.0,<3",
+    "pandas>=2.2,<4",
+    "scipy>=1.14,<2",
+    "mpmath>=1.3,<2",
+    "QuantLib==1.44.1",
+]
+bench = [
+    "numpy>=2.0,<3",
+    "pandas>=2.2,<4",
+    "scipy>=1.14,<2",
+    "mpmath>=1.3,<2",
+    "QuantLib==1.44.1",
+    "matplotlib>=3.9,<4",
+]
+data = [
+    "numpy>=2.0,<3",
+    "pandas>=2.2,<4",
+    "rdata>=0.11,<1",
+]
+dev = [
+    "ruff>=0.14,<1",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

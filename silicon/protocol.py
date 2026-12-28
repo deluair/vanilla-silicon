@@ -93,8 +93,21 @@ def pack_contracts_input(
     max_iter: int = 64,
     flags: int = 0,
 ) -> bytes:
-    """Pack SoA option contract arrays into the binary input wire format."""
+    """Pack SoA option contract arrays into the binary input wire format.
+
+    Current native kernels always read per-contract model IDs from column 7 (`MODEL_PER_CONTRACT`)
+    and reserve header words `hdr[3]` and `hdr[5..7]`, so non-default `model_default` or non-zero
+    `flags` are rejected fail-closed here rather than being silently ignored.
+    """
     import numpy as np
+
+    if model_default != MODEL_PER_CONTRACT:
+        raise ValueError(
+            f"Unsupported model_default={model_default}: native kernels require per-contract "
+            f"column-7 model IDs (MODEL_PER_CONTRACT={MODEL_PER_CONTRACT})"
+        )
+    if flags != 0:
+        raise ValueError(f"Unsupported non-zero header flags={flags:#x} (reserved; must be 0)")
 
     arrs = [
         np.ascontiguousarray(a, dtype="<f8")

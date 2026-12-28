@@ -48,7 +48,7 @@ SPX_T = SPX_DAYS_TO_EXPIRY / 365.0
 # Primary source: Federal Reserve Economic Data (FRED) series DTB3 (3-Month Treasury Bill
 # Secondary Market Rate, Discount Basis, Percent, Daily) on 2013-06-24 = 0.06% (0.0006).
 # Convert 91-day ACT/360 bank-discount quote to ACT/365 continuous yield:
-#   P = 1 - d * (91 / 360),  r_cont = -(365 / 91) * ln(P) = 0.0006083795384434806.
+#   P = 1 - d * (91 / 360),  r_cont = -(365 / 91) * ln(P) = 0.0006083794699427381.
 SPX_DTB3_DISCOUNT = 0.0006
 SPX_R = -(365.0 / 91.0) * math.log(1.0 - SPX_DTB3_DISCOUNT * (91.0 / 360.0))
 
@@ -65,6 +65,17 @@ REQUIRED_MANIFEST_FILES = frozenset(
 )
 
 TEXT_SUFFIXES = {".csv", ".json", ".txt", ".md"}
+
+MANIFEST_CITATIONS = (
+    "Black, F., & Scholes, M. (1973). The Pricing of Options and Corporate Liabilities. Journal of Political Economy, 81(3), 637-654.",
+    "Merton, R. C. (1973). Theory of Rational Option Pricing. Bell Journal of Economics and Management Science, 4(1), 141-183.",
+    "Black, F. (1976). The Pricing of Commodity Contracts. Journal of Financial Economics, 3(1-2), 167-179.",
+    "Bachelier, L. (1900). Theorie de la speculation. Annales scientifiques de l'Ecole Normale Superieure, 17, 21-86.",
+    "Jackel, P. (2015). Let's Be Rational. Wilmott, 2015(75), 40-53.",
+    "Cody, W. J. (1969). Rational Chebyshev Approximations for the Error Function. Mathematics of Computation, 23(107), 631-637.",
+    "Hamidieh, K. (2017). RND: Risk Neutral Density Extraction Package (CRAN v1.2, Cboe S&P 500 2013-06-24 snapshot).",
+    "Board of Governors of the Federal Reserve System (US), 3-Month Treasury Bill Secondary Market Rate, Discount Basis [DTB3], retrieved from FRED (2013-06-24 = 0.06%).",
+)
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -243,6 +254,7 @@ def rebuild_spx_from_local_tar() -> None:
         "which is the exact Black-76 normalization (r = 0) used by Deribit for IV; this is distinct "
         "from Deribit's displayed spot-index USD value `mark_price_coin * index_price`."
     )
+    manifest["citations"] = list(MANIFEST_CITATIONS)
     for entry in manifest["files"]:
         if entry.get("file") == "data/sp500_2013_06_24.csv":
             entry["size_bytes"] = len(spx_csv_bytes)
@@ -436,16 +448,7 @@ def fetch_and_pin() -> None:
                 "from Deribit's displayed spot-index USD value `mark_price_coin * index_price`."
             ),
         },
-        "citations": [
-            "Black, F., & Scholes, M. (1973). The Pricing of Options and Corporate Liabilities. Journal of Political Economy, 81(3), 637-654.",
-            "Merton, R. C. (1973). Theory of Rational Option Pricing. Bell Journal of Economics and Management Science, 4(1), 141-183.",
-            "Black, F. (1976). The Pricing of Commodity Contracts. Journal of Financial Economics, 3(1-2), 167-179.",
-            "Bachelier, L. (1900). Theorie de la speculation. Annales scientifiques de l'Ecole Normale Superieure, 17, 21-86.",
-            "Jackel, P. (2015). Let's Be Rational. Wilmott, 2015(75), 40-53.",
-            "Cody, W. J. (1969). Rational Chebyshev Approximations for the Error Function. Mathematics of Computation, 23(107), 631-637.",
-            "Hamidieh, K. (2017). RND: Risk Neutral Density Extraction Package (CRAN v1.2, Cboe S&P 500 2013-06-24 snapshot).",
-            "Board of Governors of the Federal Reserve System (US), 3-Month Treasury Bill Secondary Market Rate, Discount Basis [DTB3], retrieved from FRED (2013-06-24 = 0.06%).",
-        ],
+        "citations": list(MANIFEST_CITATIONS),
         "files": files_list,
     }
     MANIFEST_PATH.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")

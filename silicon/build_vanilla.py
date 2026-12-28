@@ -83,7 +83,7 @@ WS_IN_VP = 0x250  # sigma (Mode 0) or price_mkt (Modes 1, 2)
 WS_IN_W = 0x260
 WS_IN_MD = 0x270
 
-# Price + 8 Greeks outputs
+# Price + 7 Analytical Greeks outputs
 WS_OUT_PR = 0x280
 WS_OUT_DL = 0x290
 WS_OUT_GM = 0x2A0
@@ -615,7 +615,9 @@ def _emit_price_greeks_2d(asm: Arm64Asm) -> None:
 
     Reads inputs from [WS + WS_IN_SF .. WS_IN_MD].
     Writes outputs to [WS + WS_OUT_PR .. WS_OUT_VL].
-    Preserves x19..x28, FP, LR. Keeps hot intermediates in preserved v8..v15, v27..v31.
+    Preserves x19..x28, FP, LR.
+    Internal non-AAPCS64 SIMD ABI: clobbers v0..v31 (including d8..d15; hot intermediates live in
+    v8..v15, v27..v31). Any future C-ABI `.dylib` wrapper must save/restore d8..d15 in its prologue/epilogue.
     """
     asm.label("_price_greeks_2d")
     asm.stp_pre(FP, LR, SP, -16)
@@ -961,7 +963,9 @@ def _emit_invert_iv_bs_2d(asm: Arm64Asm) -> None:
 
     Inputs in [WS + WS_IN_SF .. WS_IN_MD], max_iter in [WS + WS_MAX_ITER].
     Outputs in [WS + WS_IV_SIG .. WS_IV_RES].
-    Preserves x19..x28. Uses v8..v15 for persistent loop state (preserved across all math calls!).
+    Preserves x19..x28, FP, LR.
+    Internal non-AAPCS64 SIMD ABI: clobbers v0..v31 (including d8..d15, used for persistent loop state
+    across leaf `_neon_*` calls). Any future C-ABI `.dylib` wrapper must save/restore d8..d15.
     """
     asm.label("_invert_iv_bs_2d")
     asm.stp_pre(FP, LR, SP, -16)
@@ -1496,7 +1500,9 @@ def _emit_invert_iv_bach_2d(asm: Arm64Asm) -> None:
 
     Inputs in [WS + WS_IN_SF .. WS_IN_MD], max_iter in [WS + WS_MAX_ITER].
     Outputs in [WS + WS_IV_SIG .. WS_IV_RES].
-    Preserves x19..x28. Uses v8..v15 for persistent loop state.
+    Preserves x19..x28, FP, LR.
+    Internal non-AAPCS64 SIMD ABI: clobbers v0..v31 (including d8..d15, used for persistent loop state
+    across leaf `_neon_*` calls). Any future C-ABI `.dylib` wrapper must save/restore d8..d15.
     """
     asm.label("_invert_iv_bach_2d")
     asm.stp_pre(FP, LR, SP, -16)
@@ -1895,7 +1901,10 @@ def _emit_invert_iv_bach_2d(asm: Arm64Asm) -> None:
 
 
 def _emit_invert_iv_dispatch_2d(asm: Arm64Asm) -> None:
-    """Dispatch pair to _invert_iv_bs_2d, _invert_iv_bach_2d, or both (mixed pair)."""
+    """Dispatch pair to _invert_iv_bs_2d, _invert_iv_bach_2d, or both (mixed pair).
+
+    Preserves x19..x28, FP, LR. Internal non-AAPCS64 SIMD ABI: clobbers v0..v31 (including d8..d15).
+    """
     asm.label("_invert_iv_dispatch_2d")
     asm.stp_pre(FP, LR, SP, -16)
 
@@ -2324,7 +2333,7 @@ def build_vanilla_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.str(24, WS, WS_N_CONV)
     asm.b("_compute_done")
 
-    # ---------------- MODE 0: Vectorized Pricing + 8 Analytical Greeks ----------------
+    # ---------------- MODE 0: Vectorized Pricing + 7 Analytical Greeks ----------------
     # Single-branch bottom-tested bulk pair loop (hoists i+1 < N out of all 16 loads/stores!)
     asm.label("_run_mode0")
     asm.movz(19, 0)             # x19 = byte offset into column
@@ -2423,7 +2432,7 @@ def build_vanilla_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.str(14, WS, WS_N_CONV)
     asm.str(15, WS, WS_N_ARB)
 
-    # Mode 2: store repriced price + all 8 analytical Greeks (cols 4..11)
+    # Mode 2: store repriced price + all 7 analytical Greeks (cols 4..11)
     asm.cmp_imm(23, 2)
     asm.b_cond("ne", "_m12_bulk_next")
 

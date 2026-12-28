@@ -65,7 +65,14 @@ for key in ("arm64", "neon_c", "scalar_c"):
 PY
 
 echo "=== Gate 4: Full Parity (QuantLib + SciPy + 50-Digit mpmath), ULP & Safety Pytest Suite ==="
-PYTHONPATH="$ROOT" uv run --with pytest --with numpy --with pandas --with scipy --with mpmath --with QuantLib pytest -v tests/
+PYTHONPATH="$ROOT" uv run --no-project \
+    --with 'pytest>=9.0,<10' \
+    --with 'numpy>=2.0,<3' \
+    --with 'pandas>=2.2,<4' \
+    --with 'scipy>=1.14,<2' \
+    --with 'mpmath>=1.3,<2' \
+    --with 'QuantLib==1.44.1' \
+    pytest -v tests/
 
 echo "=== Gate 5: Static Lint (ruff) ==="
 if command -v ruff >/dev/null 2>&1; then

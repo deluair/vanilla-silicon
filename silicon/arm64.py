@@ -9,9 +9,29 @@ from __future__ import annotations
 import struct
 from collections.abc import Callable
 
+
+class _SpecialReg:
+    """Distinct sentinel for AArch64 register-31 encodings (`SP` vs `XZR`).
+
+    Intentionally not an `int` subclass so `SP != XZR`, `SP != 31`, and `XZR != 31`,
+    eliminating silent `XZR == SP == 31` aliasing bugs while `_check_reg()` enforces
+    architectural operand legality (`allow_sp` vs `allow_xzr`).
+    """
+
+    __slots__ = ("name",)
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def __repr__(self) -> str:
+        return self.name
+
+
+Reg = int | _SpecialReg
+
 # Register constants
-XZR = 31
-SP = 31
+XZR = _SpecialReg("XZR")
+SP = _SpecialReg("SP")
 FP = 29
 LR = 30
 
@@ -37,10 +57,20 @@ COND = {
 }
 
 
-def _check_reg(r: int, allow_31: bool = False) -> int:
-    hi = 31 if allow_31 else 30
-    if not (0 <= r <= hi):
-        raise ValueError(f"Invalid GP register index {r} (allow_31={allow_31})")
+def _check_reg(r: Reg, *, allow_sp: bool = False, allow_xzr: bool = False) -> int:
+    if isinstance(r, _SpecialReg):
+        if r is SP and allow_sp:
+            return 31
+        if r is XZR and allow_xzr:
+            return 31
+        raise ValueError(
+            f"Register {r!r} is not valid in this operand position "
+            f"(allow_sp={allow_sp}, allow_xzr={allow_xzr})"
+        )
+    if isinstance(r, bool) or not isinstance(r, int) or not (0 <= r <= 30):
+        raise ValueError(
+            f"Invalid GP register {r!r} (expected 0..30, or explicit SP/XZR where permitted)"
+        )
     return r & 0x1F
 
 
@@ -129,53 +159,55 @@ class Arm64Asm:
                 else:
                     self.movk(rd, c, idx * 16)
 
-    def mov(self, rd: int, rm: int) -> None:
+    def mov(self, rd: Reg, rm: Reg) -> None:
         """64-bit register move (ORR Xd, XZR, Xm; or ADD Xd, Xm, #0 if SP involved)."""
-        if rd == SP or rm == SP:
+        if rd is SP or rm is SP:
+            if rd is XZR or rm is XZR:
+                raise ValueError("Cannot move directly between SP and XZR in a single AArch64 instruction")
             self.add_imm(rd, rm, 0)
         else:
-            self.emit(0xAA0003E0 | (_check_reg(rm) << 16) | _check_reg(rd))
+            self.emit(0xAA0003E0 | (_check_reg(rm, allow_xzr=True) << 16) | _check_reg(rd, allow_xzr=True))
 
     # ---------------- Integer ALU & Shifts ----------------
 
-    def add_imm(self, rd: int, rn: int, imm12: int, shift12: bool = False) -> None:
+    def add_imm(self, rd: Reg, rn: Reg, imm12: int, shift12: bool = False) -> None:
         assert 0 <= imm12 < 4096
         sh = 1 if shift12 else 0
         self.emit(
             0x91000000
             | (sh << 22)
             | (imm12 << 10)
-            | (_check_reg(rn, allow_31=True) << 5)
-            | _check_reg(rd, allow_31=True)
+            | (_check_reg(rn, allow_sp=True) << 5)
+            | _check_reg(rd, allow_sp=True)
         )
 
-    def sub_imm(self, rd: int, rn: int, imm12: int, shift12: bool = False) -> None:
+    def sub_imm(self, rd: Reg, rn: Reg, imm12: int, shift12: bool = False) -> None:
         assert 0 <= imm12 < 4096
         sh = 1 if shift12 else 0
         self.emit(
             0xD1000000
             | (sh << 22)
             | (imm12 << 10)
-            | (_check_reg(rn, allow_31=True) << 5)
-            | _check_reg(rd, allow_31=True)
+            | (_check_reg(rn, allow_sp=True) << 5)
+            | _check_reg(rd, allow_sp=True)
         )
 
-    def subs_imm(self, rd: int, rn: int, imm12: int) -> None:
+    def subs_imm(self, rd: Reg, rn: Reg, imm12: int) -> None:
         assert 0 <= imm12 < 4096
         self.emit(
             0xF1000000
             | (imm12 << 10)
-            | (_check_reg(rn, allow_31=True) << 5)
-            | _check_reg(rd, allow_31=True)
+            | (_check_reg(rn, allow_sp=True) << 5)
+            | _check_reg(rd, allow_xzr=True)
         )
 
-    def adds_imm(self, rd: int, rn: int, imm12: int) -> None:
+    def adds_imm(self, rd: Reg, rn: Reg, imm12: int) -> None:
         assert 0 <= imm12 < 4096
         self.emit(
             0xB1000000
             | (imm12 << 10)
-            | (_check_reg(rn, allow_31=True) << 5)
-            | _check_reg(rd, allow_31=True)
+            | (_check_reg(rn, allow_sp=True) << 5)
+            | _check_reg(rd, allow_xzr=True)
         )
 
     def cmn_imm(self, rn: int, imm12: int) -> None:
@@ -205,13 +237,13 @@ class Arm64Asm:
         w = 0x8B000000 | (_check_reg(rm) << 16) | (shift_lsl << 10) | (_check_reg(rn) << 5) | _check_reg(rd)
         self.emit(w)
 
-    def sub(self, rd: int, rn: int, rm: int, shift_lsl: int = 0) -> None:
+    def sub(self, rd: Reg, rn: Reg, rm: Reg, shift_lsl: int = 0) -> None:
         assert 0 <= shift_lsl < 64
-        w = 0xCB000000 | (_check_reg(rm) << 16) | (shift_lsl << 10) | (_check_reg(rn, allow_31=True) << 5) | _check_reg(rd)
+        w = 0xCB000000 | (_check_reg(rm) << 16) | (shift_lsl << 10) | (_check_reg(rn, allow_xzr=True) << 5) | _check_reg(rd)
         self.emit(w)
 
-    def subs(self, rd: int, rn: int, rm: int) -> None:
-        self.emit(0xEB000000 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(rd, allow_31=True))
+    def subs(self, rd: Reg, rn: Reg, rm: Reg) -> None:
+        self.emit(0xEB000000 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(rd, allow_xzr=True))
 
     def cmp(self, rn: int, rm: int) -> None:
         self.subs(XZR, rn, rm)
@@ -313,13 +345,13 @@ class Arm64Asm:
 
     # ---------------- Memory (Integer, FP64 Scalar, NEON 128-bit Q) ----------------
 
-    def ldr(self, rt: int, rn: int, imm_bytes: int = 0) -> None:
+    def ldr(self, rt: int, rn: Reg, imm_bytes: int = 0) -> None:
         assert imm_bytes >= 0 and imm_bytes % 8 == 0 and (imm_bytes // 8) < 4096
-        self.emit(0xF9400000 | ((imm_bytes // 8) << 10) | (_check_reg(rn, allow_31=True) << 5) | _check_reg(rt))
+        self.emit(0xF9400000 | ((imm_bytes // 8) << 10) | (_check_reg(rn, allow_sp=True) << 5) | _check_reg(rt))
 
-    def str(self, rt: int, rn: int, imm_bytes: int = 0) -> None:
+    def str(self, rt: int, rn: Reg, imm_bytes: int = 0) -> None:
         assert imm_bytes >= 0 and imm_bytes % 8 == 0 and (imm_bytes // 8) < 4096
-        self.emit(0xF9000000 | ((imm_bytes // 8) << 10) | (_check_reg(rn, allow_31=True) << 5) | _check_reg(rt))
+        self.emit(0xF9000000 | ((imm_bytes // 8) << 10) | (_check_reg(rn, allow_sp=True) << 5) | _check_reg(rt))
 
     def ldr_reg_lsl3(self, rt: int, rn: int, rm: int) -> None:
         """LDR Xt, [Xn, Xm, LSL #3]"""
@@ -341,34 +373,34 @@ class Arm64Asm:
         assert -256 <= simm9 <= 255
         self.emit(0x38000400 | ((simm9 & 0x1FF) << 12) | (_check_reg(rn) << 5) | _check_reg(rt))
 
-    def stp_pre(self, rt1: int, rt2: int, rn: int, simm_bytes: int) -> None:
+    def stp_pre(self, rt1: int, rt2: int, rn: Reg, simm_bytes: int) -> None:
         assert simm_bytes % 8 == 0 and -512 <= simm_bytes <= 504
         imm7 = (simm_bytes // 8) & 0x7F
-        w = 0xA9800000 | (imm7 << 15) | (_check_reg(rt2) << 10) | (_check_reg(rn, allow_31=True) << 5) | _check_reg(rt1)
+        w = 0xA9800000 | (imm7 << 15) | (_check_reg(rt2) << 10) | (_check_reg(rn, allow_sp=True) << 5) | _check_reg(rt1)
         self.emit(w)
 
-    def stp_post(self, rt1: int, rt2: int, rn: int, simm_bytes: int) -> None:
+    def stp_post(self, rt1: int, rt2: int, rn: Reg, simm_bytes: int) -> None:
         assert simm_bytes % 8 == 0 and -512 <= simm_bytes <= 504
         imm7 = (simm_bytes // 8) & 0x7F
-        w = 0xA8800000 | (imm7 << 15) | (_check_reg(rt2) << 10) | (_check_reg(rn, allow_31=True) << 5) | _check_reg(rt1)
+        w = 0xA8800000 | (imm7 << 15) | (_check_reg(rt2) << 10) | (_check_reg(rn, allow_sp=True) << 5) | _check_reg(rt1)
         self.emit(w)
 
-    def stp(self, rt1: int, rt2: int, rn: int, simm_bytes: int = 0) -> None:
+    def stp(self, rt1: int, rt2: int, rn: Reg, simm_bytes: int = 0) -> None:
         assert simm_bytes % 8 == 0 and -512 <= simm_bytes <= 504
         imm7 = (simm_bytes // 8) & 0x7F
-        w = 0xA9000000 | (imm7 << 15) | (_check_reg(rt2) << 10) | (_check_reg(rn, allow_31=True) << 5) | _check_reg(rt1)
+        w = 0xA9000000 | (imm7 << 15) | (_check_reg(rt2) << 10) | (_check_reg(rn, allow_sp=True) << 5) | _check_reg(rt1)
         self.emit(w)
 
-    def ldp(self, rt1: int, rt2: int, rn: int, simm_bytes: int = 0) -> None:
+    def ldp(self, rt1: int, rt2: int, rn: Reg, simm_bytes: int = 0) -> None:
         assert simm_bytes % 8 == 0 and -512 <= simm_bytes <= 504
         imm7 = (simm_bytes // 8) & 0x7F
-        w = 0xA9400000 | (imm7 << 15) | (_check_reg(rt2) << 10) | (_check_reg(rn, allow_31=True) << 5) | _check_reg(rt1)
+        w = 0xA9400000 | (imm7 << 15) | (_check_reg(rt2) << 10) | (_check_reg(rn, allow_sp=True) << 5) | _check_reg(rt1)
         self.emit(w)
 
-    def ldp_post(self, rt1: int, rt2: int, rn: int, simm_bytes: int) -> None:
+    def ldp_post(self, rt1: int, rt2: int, rn: Reg, simm_bytes: int) -> None:
         assert simm_bytes % 8 == 0 and -512 <= simm_bytes <= 504
         imm7 = (simm_bytes // 8) & 0x7F
-        w = 0xA8C00000 | (imm7 << 15) | (_check_reg(rt2) << 10) | (_check_reg(rn, allow_31=True) << 5) | _check_reg(rt1)
+        w = 0xA8C00000 | (imm7 << 15) | (_check_reg(rt2) << 10) | (_check_reg(rn, allow_sp=True) << 5) | _check_reg(rt1)
         self.emit(w)
 
     # ---------------- 16-bit Halfword Loads/Stores (int16_t feat_buf) ----------------
@@ -423,15 +455,15 @@ class Arm64Asm:
         """STR St, [Xn, Xm, LSL #2] (indexed FP32 store)."""
         self.emit(0xBC207800 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_vec(st))
 
-    def ldr_d(self, dt: int, rn: int, imm_bytes: int = 0) -> None:
+    def ldr_d(self, dt: int, rn: Reg, imm_bytes: int = 0) -> None:
         """LDR Dt, [Xn, #imm] (64-bit FP64 scalar load)."""
         assert imm_bytes >= 0 and imm_bytes % 8 == 0 and (imm_bytes // 8) < 4096
-        self.emit(0xFD400000 | ((imm_bytes // 8) << 10) | (_check_reg(rn, allow_31=True) << 5) | _check_vec(dt))
+        self.emit(0xFD400000 | ((imm_bytes // 8) << 10) | (_check_reg(rn, allow_sp=True) << 5) | _check_vec(dt))
 
-    def str_d(self, dt: int, rn: int, imm_bytes: int = 0) -> None:
+    def str_d(self, dt: int, rn: Reg, imm_bytes: int = 0) -> None:
         """STR Dt, [Xn, #imm] (64-bit FP64 scalar store)."""
         assert imm_bytes >= 0 and imm_bytes % 8 == 0 and (imm_bytes // 8) < 4096
-        self.emit(0xFD000000 | ((imm_bytes // 8) << 10) | (_check_reg(rn, allow_31=True) << 5) | _check_vec(dt))
+        self.emit(0xFD000000 | ((imm_bytes // 8) << 10) | (_check_reg(rn, allow_sp=True) << 5) | _check_vec(dt))
 
     def ldr_d_post(self, dt: int, rn: int, simm9: int) -> None:
         """LDR Dt, [Xn], #simm9"""
@@ -451,15 +483,15 @@ class Arm64Asm:
         """STR Dt, [Xn, Xm, LSL #3]"""
         self.emit(0xFC207800 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_vec(dt))
 
-    def ldr_q(self, qt: int, rn: int, imm_bytes: int = 0) -> None:
+    def ldr_q(self, qt: int, rn: Reg, imm_bytes: int = 0) -> None:
         """LDR Qt, [Xn, #imm] (128-bit NEON vector load, 2x FP64)."""
         assert imm_bytes >= 0 and imm_bytes % 16 == 0 and (imm_bytes // 16) < 4096
-        self.emit(0x3DC00000 | ((imm_bytes // 16) << 10) | (_check_reg(rn, allow_31=True) << 5) | _check_vec(qt))
+        self.emit(0x3DC00000 | ((imm_bytes // 16) << 10) | (_check_reg(rn, allow_sp=True) << 5) | _check_vec(qt))
 
-    def str_q(self, qt: int, rn: int, imm_bytes: int = 0) -> None:
+    def str_q(self, qt: int, rn: Reg, imm_bytes: int = 0) -> None:
         """STR Qt, [Xn, #imm] (128-bit NEON vector store, 2x FP64)."""
         assert imm_bytes >= 0 and imm_bytes % 16 == 0 and (imm_bytes // 16) < 4096
-        self.emit(0x3D800000 | ((imm_bytes // 16) << 10) | (_check_reg(rn, allow_31=True) << 5) | _check_vec(qt))
+        self.emit(0x3D800000 | ((imm_bytes // 16) << 10) | (_check_reg(rn, allow_sp=True) << 5) | _check_vec(qt))
 
     def ldr_q_post(self, qt: int, rn: int, simm9: int) -> None:
         """LDR Qt, [Xn], #simm9 (post-increment 128-bit NEON load)."""
@@ -511,32 +543,32 @@ class Arm64Asm:
         assert -256 <= simm9 <= 255
         self.emit(0xB8000000 | ((simm9 & 0x1FF) << 12) | (_check_reg(rn) << 5) | _check_reg(wt))
 
-    def stp_q(self, qt1: int, qt2: int, rn: int, simm_bytes: int = 0) -> None:
+    def stp_q(self, qt1: int, qt2: int, rn: Reg, simm_bytes: int = 0) -> None:
         """STP Qt1, Qt2, [Xn, #simm] (256-bit pair store)."""
         assert simm_bytes % 16 == 0 and -1024 <= simm_bytes <= 1008
         imm7 = (simm_bytes // 16) & 0x7F
-        w = 0xAD000000 | (imm7 << 15) | (_check_vec(qt2) << 10) | (_check_reg(rn, allow_31=True) << 5) | _check_vec(qt1)
+        w = 0xAD000000 | (imm7 << 15) | (_check_vec(qt2) << 10) | (_check_reg(rn, allow_sp=True) << 5) | _check_vec(qt1)
         self.emit(w)
 
-    def stp_q_post(self, qt1: int, qt2: int, rn: int, simm_bytes: int) -> None:
+    def stp_q_post(self, qt1: int, qt2: int, rn: Reg, simm_bytes: int) -> None:
         """STP Qt1, Qt2, [Xn], #simm (post-index 256-bit pair store)."""
         assert simm_bytes % 16 == 0 and -1024 <= simm_bytes <= 1008
         imm7 = (simm_bytes // 16) & 0x7F
-        w = 0xAC800000 | (imm7 << 15) | (_check_vec(qt2) << 10) | (_check_reg(rn, allow_31=True) << 5) | _check_vec(qt1)
+        w = 0xAC800000 | (imm7 << 15) | (_check_vec(qt2) << 10) | (_check_reg(rn, allow_sp=True) << 5) | _check_vec(qt1)
         self.emit(w)
 
-    def ldp_q(self, qt1: int, qt2: int, rn: int, simm_bytes: int = 0) -> None:
+    def ldp_q(self, qt1: int, qt2: int, rn: Reg, simm_bytes: int = 0) -> None:
         """LDP Qt1, Qt2, [Xn, #simm] (256-bit pair load)."""
         assert simm_bytes % 16 == 0 and -1024 <= simm_bytes <= 1008
         imm7 = (simm_bytes // 16) & 0x7F
-        w = 0xAD400000 | (imm7 << 15) | (_check_vec(qt2) << 10) | (_check_reg(rn, allow_31=True) << 5) | _check_vec(qt1)
+        w = 0xAD400000 | (imm7 << 15) | (_check_vec(qt2) << 10) | (_check_reg(rn, allow_sp=True) << 5) | _check_vec(qt1)
         self.emit(w)
 
-    def ldp_q_post(self, qt1: int, qt2: int, rn: int, simm_bytes: int) -> None:
+    def ldp_q_post(self, qt1: int, qt2: int, rn: Reg, simm_bytes: int) -> None:
         """LDP Qt1, Qt2, [Xn], #simm (post-index 256-bit pair load)."""
         assert simm_bytes % 16 == 0 and -1024 <= simm_bytes <= 1008
         imm7 = (simm_bytes // 16) & 0x7F
-        w = 0xACC00000 | (imm7 << 15) | (_check_vec(qt2) << 10) | (_check_reg(rn, allow_31=True) << 5) | _check_vec(qt1)
+        w = 0xACC00000 | (imm7 << 15) | (_check_vec(qt2) << 10) | (_check_reg(rn, allow_sp=True) << 5) | _check_vec(qt1)
         self.emit(w)
 
     def ldp_s(self, st1: int, st2: int, rn: int, simm_bytes: int = 0) -> None:
@@ -601,10 +633,10 @@ class Arm64Asm:
 
     # ---------------- 32-bit uint32 Loads/Stores (Compact FE & Cluster Group IDs) ----------------
 
-    def ldr_w(self, wt: int, rn: int, imm_bytes: int = 0) -> None:
+    def ldr_w(self, wt: int, rn: Reg, imm_bytes: int = 0) -> None:
         """LDR Wt, [Xn, #imm] (zero-extending 32-bit uint32 load into 64-bit Xt)."""
         assert imm_bytes >= 0 and imm_bytes % 4 == 0 and (imm_bytes // 4) < 4096
-        self.emit(0xB9400000 | ((imm_bytes // 4) << 10) | (_check_reg(rn, allow_31=True) << 5) | _check_reg(wt))
+        self.emit(0xB9400000 | ((imm_bytes // 4) << 10) | (_check_reg(rn, allow_sp=True) << 5) | _check_reg(wt))
 
     def str_w(self, wt: int, rn: int, imm_bytes: int = 0) -> None:
         """STR Wt, [Xn, #imm] (32-bit uint32 store)."""
@@ -1048,7 +1080,8 @@ class Arm64Asm:
         self.emit(0)
 
         def _patch(rel_bytes: int) -> int:
-            assert rel_bytes % 4 == 0
+            if rel_bytes % 4 != 0 or not (-(1 << 27) <= rel_bytes < (1 << 27)):
+                raise ValueError(f"B target {label_name} out of ±128 MiB range or misaligned: {rel_bytes}")
             imm26 = (rel_bytes >> 2) & 0x3FFFFFF
             return 0x14000000 | imm26
 
@@ -1059,7 +1092,8 @@ class Arm64Asm:
         self.emit(0)
 
         def _patch(rel_bytes: int) -> int:
-            assert rel_bytes % 4 == 0
+            if rel_bytes % 4 != 0 or not (-(1 << 27) <= rel_bytes < (1 << 27)):
+                raise ValueError(f"BL target {label_name} out of ±128 MiB range or misaligned: {rel_bytes}")
             imm26 = (rel_bytes >> 2) & 0x3FFFFFF
             return 0x94000000 | imm26
 

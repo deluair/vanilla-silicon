@@ -167,4 +167,4 @@ PYTHONPATH=. uv run --with numpy --with pandas --with scipy --with mpmath --with
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT for all original source code — see [LICENSE](LICENSE). Pinned third-party data archives (including `data/RND_1.2.tar.gz`, licensed under `GPL (>= 2)`) are documented separately in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

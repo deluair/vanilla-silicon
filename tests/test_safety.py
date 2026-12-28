@@ -54,8 +54,8 @@ def _valid_bsm_payload() -> bytes:
     )
 
 
-def _large_iv_payload(n: int = 80_000) -> bytes:
-    """Create a ~20-30 ms IV workload for testing mid-compute TOCTOU output path swap."""
+def _large_iv_payload(n: int = 200_000) -> bytes:
+    """Create a ~55-75 ms IV workload for testing mid-compute TOCTOU output path swap."""
     return pack_contracts_input(
         MODE_IV_INVERT,
         np.full(n, 100.0),
@@ -134,14 +134,20 @@ def test_exact_aliasing_guard_direct_symlink_hardlink_and_toctou_race(
     # 4. Mid-compute TOCTOU race: out_path does NOT exist at process launch, then is linked to in_f
     #    during the compute loop so only the post-open fstat(fd_out) guard (open without O_TRUNC!)
     #    can catch it and protect in_f from truncation.
-    race_orig = _large_iv_payload(80_000)
+    race_orig = _large_iv_payload(200_000)
     race_in = tmp_path / "race_in.bin"
     race_in.write_bytes(race_orig)
     race_out = tmp_path / "race_out.bin"
     proc = subprocess.Popen([str(bin_path), str(race_in), str(race_out)])
-    time.sleep(0.004)  # after initial open/stat64, well before 80k IV compute completes
-    if not race_out.exists():
+    # Wait up to 8 ms in 1 ms steps so initial open/stat64/mmap completes while 200k IV is still running.
+    deadline = time.monotonic() + 0.008
+    while time.monotonic() < deadline and proc.poll() is None:
+        time.sleep(0.001)
+    assert proc.poll() is None, f"{bin_path.name} exited early (rc={proc.returncode}) before TOCTOU link"
+    try:
         os.link(race_in, race_out)
+    except FileExistsError:
+        pass
     rc4 = proc.wait(timeout=15)
     assert race_in.read_bytes() == race_orig, "TOCTOU race truncated input file!"
     assert rc4 == EXIT_ALIAS_GUARD, f"{bin_path.name} mid-compute TOCTOU swap returned rc={rc4}, expected 7"

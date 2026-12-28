@@ -29,7 +29,8 @@
     "Bachelier, L. (1900). Theorie de la speculation. Annales scientifiques de l'Ecole Normale Superieure, 17, 21-86.",
     "Jackel, P. (2015). Let's Be Rational. Wilmott, 2015(75), 40-53.",
     "Cody, W. J. (1969). Rational Chebyshev Approximations for the Error Function. Mathematics of Computation, 23(107), 631-637.",
-    "Hamidieh, K. (2017). RND: Risk Neutral Density Extraction Package (CRAN v1.2, Cboe S&P 500 2013-06-24 snapshot)."
+    "Hamidieh, K. (2017). RND: Risk Neutral Density Extraction Package (CRAN v1.2, Cboe S&P 500 2013-06-24 snapshot).",
+    "Board of Governors of the Federal Reserve System (US), 3-Month Treasury Bill Secondary Market Rate, Discount Basis [DTB3], retrieved from FRED (2013-06-24 = 0.06%)."
   ],
   "files": [
     {
